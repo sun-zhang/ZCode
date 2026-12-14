@@ -2737,3 +2737,15 @@ exceptions:
     rule: unmanaged-new-file
     paths: [packages/desktop/src/main/desktopWindowTransform.ts]
     reason: v4.2.0 已合入的 Linux 窗口缩放/拖动状态跟踪器（commit 3f367f4680），位于既有的 desktopWindowChrome.ts 同目录并仅由其调用以在非拖动期间移除外壳 clip-path；原提交漏登架构例外，不新增模块边界，接管整个 desktop 主进程目录不在本次开源同步范围内。
+  - id: upstream-v4.2.0-request-security-edition
+    rule: unmanaged-new-file
+    paths: [apps/zcode-cli/packages/adapters/src/model/request-security-edition/index.ts, apps/zcode-cli/packages/adapters/src/model/request-security-edition/recovery.ts, apps/zcode-cli/packages/telemetry/src/request-security-edition/index.ts, packages/desktop/src/main/request-security-edition/index.ts, packages/ui/src/request-security-edition/claim.ts, packages/ui/src/request-security-edition/index.ts, packages/ui/src/request-security-edition/messages.ts, packages/ui/src/request-security-edition/parity.ts]
+    reason: 上游 v4.2.0（82a618d4）原样合入的请求安全版模块，合并时内容与上游逐字节一致（git diff 82a618d4 为空）；本次合并只做版本同步，不接管上游未受管目录的模块登记，后续本地改动仍须先登记 managed 模块。
+  - id: upstream-v4.2.0-arms-browser-bootstrap
+    rule: unmanaged-new-file
+    paths: [packages/desktop/src/renderer/src/armsBrowserBootstrap.ts, packages/desktop/src/shared/armsBrowserInit.ts]
+    reason: 上游 v4.2.0（82a618d4）原样合入的 ARMS 浏览器端监控引导文件，合并时内容与上游一致；不新增本地行为，不接管 desktop renderer/shared 未受管目录。
+  - id: upstream-v4.2.0-conversation-telemetry-parity
+    rule: unmanaged-new-file
+    paths: [packages/ui/src/lib/conversationTelemetryLegacyParityE2E.ts, packages/ui/src/lib/conversationTelemetryParityScenarioDefinitions.ts, packages/ui/src/lib/conversationTelemetryParityStateE2E.ts, packages/ui/src/v4/telemetry/conversationTelemetryParityE2E.ts]
+    reason: 上游 v4.2.0（82a618d4）原样合入的会话埋点对齐（parity）定义与 E2E 状态文件，合并时内容与上游一致；纯版本同步不引入本地改动，不接管 ui lib/v4 未受管目录。
