@@ -1,3 +1,4 @@
+import type { ToolSearchDelivery } from "@zcode/contracts";
 import type { BackgroundBashOutputResult } from "@zcode/shared";
 import type { ModelToolContract, RuntimeInputPresentation } from "@zcode/contracts";
 import type {
@@ -262,6 +263,7 @@ export interface AgentRuntimeTurnMethods {
     traceContext?: TraceContext;
   }): Promise<void>;
   hasRunningBackgroundTasks(): boolean;
+  hasRuntimeTask(taskId: string): boolean;
   getSessionId(): SessionId;
   listWorkspaceCheckpoints(options?: { limit?: number }): Promise<WorkspaceCheckpointSummary[]>;
   forkWorkspaceFromCheckpoint(options?: {
@@ -306,7 +308,7 @@ export interface AgentRuntimeTurnMethods {
       onStatus?: (event: ModelNetworkStatusEvent) => void;
       streamRecovery?: ModelStreamRecoveryStatus;
     },
-  ): ModelStatusSink;
+  ): ModelStatusSink & Disposable;
   logModelNetworkStatus(statusEvent: ModelNetworkStatusEvent, traceContext: TraceContext): void;
   buildBackgroundTaskPayload(
     taskId: string,
@@ -363,10 +365,12 @@ export interface AgentRuntimeTurnMethods {
     compactBoundary: CompactBoundaryPayload,
     traceContext: TraceContext,
     options?: {
+      created?: number;
       model?: Model;
       operationId?: string;
       leadingReminderEntries?: readonly RuntimeMessageEntry[];
       postCompactReminderEntries?: readonly RuntimeMessageEntry[];
+      toolSearchDelivery?: ToolSearchDelivery;
     },
   ): Promise<void>;
   persistUserPrompt(
@@ -382,6 +386,7 @@ export interface AgentRuntimeTurnMethods {
       clientId?: string;
       intent?: TurnInputIntentMetadata;
       executionKind?: TurnExecutionKind;
+      goalBoundary?: import("@zcode/contracts").StableForkGoalBoundaryMetadata;
       epilogueStart?: number;
     },
   ): Promise<void>;
@@ -392,6 +397,8 @@ export interface AgentRuntimeTurnMethods {
     toModelLabel: string;
   }): void;
   persistPendingModelChangeTimeline(traceContext: TraceContext): Promise<void>;
+  recordPendingWorktreeCreation(fact: import("@zcode/contracts").WorktreeCreationFact): void;
+  persistPendingWorktreeCreationTimeline(traceContext: TraceContext): Promise<void>;
   persistSyntheticUserNotice(
     messageID: MessageId,
     text: string,
@@ -427,6 +434,8 @@ export interface AgentRuntimeTurnMethods {
           error?: { name: string; data?: Record<string, unknown> };
           finish?: string;
           tokens?: unknown;
+          signedReasoningReset?: boolean;
+          toolSearchDelivery?: ToolSearchDelivery;
         }
       | undefined,
     traceContext: TraceContext,

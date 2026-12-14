@@ -49,8 +49,21 @@ const ZCODE_PLUGIN_MANIFEST_PATH = join(".zcode-plugin", "plugin.json");
 const CLAUDE_PLUGIN_MANIFEST_PATH = join(".claude-plugin", "plugin.json");
 const CODEX_PLUGIN_MANIFEST_PATH = join(".codex-plugin", "plugin.json");
 
-/** 对齐 apps/zcode-cli/packages/adapters/src/skills/index.ts:19 */
+/** 对齐 apps/zcode-cli/packages/adapters/src/skills/index.ts */
 const MAX_DESCRIPTION_LENGTH = 1024;
+const HIGH_SURROGATE_MIN = 0xd800;
+const HIGH_SURROGATE_MAX = 0xdbff;
+
+function truncateDescription(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value;
+  let end = maxLength;
+  // 避免在 UTF-16 代理对中间切断，防止截出孤立高代理项。
+  const lastCode = end > 0 ? value.charCodeAt(end - 1) : 0;
+  if (lastCode >= HIGH_SURROGATE_MIN && lastCode <= HIGH_SURROGATE_MAX) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
 function resolveUserHomeDir() {
   const envHome = process.env.HOME?.trim() || process.env.USERPROFILE?.trim();
   return envHome && envHome.length > 0 ? envHome : homedir();
@@ -206,7 +219,7 @@ async function filterNestedScanRoots(paths: string[]): Promise<string[]> {
 async function dedupeScanRootsByRealpath(paths: string[]): Promise<string[]> {
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const path of await filterNestedScanRoots(paths)) {
+  for (const path of paths) {
     let canonical = normalizeScanRootPath(path);
     if (await exists(path)) {
       canonical = normalizeScanRootPath(await realpath(path).catch(() => path));
@@ -868,7 +881,14 @@ async function discoverSkills(params: {
   const userZcodeSkillNameKeys = params.includeUserSkills
     ? await collectSkillNameKeysInRoot(getUserZcodeSkillRoot())
     : new Set<string>();
-  const scanRootPaths = await dedupeScanRootsByRealpath(roots.map((root) => root.rootPath));
+  // 插件的父、子声明都是独立入口，不能按递归覆盖关系裁掉父入口。
+  const standaloneRoots = await filterNestedScanRoots(
+    roots.filter((root) => root.scope !== "plugin").map((root) => root.rootPath),
+  );
+  const scanRootPaths = await dedupeScanRootsByRealpath([
+    ...standaloneRoots,
+    ...roots.filter((root) => root.scope === "plugin").map((root) => root.rootPath),
+  ]);
   const rootByPath = new Map(roots.map((root) => [root.rootPath, root]));
 
   for (const rootPath of scanRootPaths) {
@@ -880,7 +900,11 @@ async function discoverSkills(params: {
       continue;
     }
 
-    const skillPaths = await collectSkillMarkdownPaths(root.rootPath, diagnostics);
+    const skillPaths = await collectSkillMarkdownPaths(
+      root.rootPath,
+      diagnostics,
+      root.scope === "plugin",
+    );
     for (const skillPath of skillPaths) {
       if (
         await isUserAgentsSkillCoveredByZcode({
@@ -928,16 +952,18 @@ async function discoverSkills(params: {
         continue;
       }
 
-      const description = parsed.hasFrontmatter ? parsed.description.trim() : "";
+      let description = parsed.hasFrontmatter ? parsed.description.trim() : "";
       if (description.length > MAX_DESCRIPTION_LENGTH) {
+        // 修复原因：与 NodeSkillAdapter 对齐，第三方 skill 的 description 超过 1024 字符时
+        // 不再跳过整个技能，改为截断至上限并保留加载，同时将诊断降级为 warning 提示已截断。
+        description = truncateDescription(description, MAX_DESCRIPTION_LENGTH);
         diagnostics.push({
           code: "skill_description_too_long",
-          severity: "error",
-          message: `Skill description is too long (>${MAX_DESCRIPTION_LENGTH}): ${resolvedName}`,
+          severity: "warning",
+          message: `Skill description exceeds ${MAX_DESCRIPTION_LENGTH} characters and was truncated: ${resolvedName}`,
           path: skillPath,
           skillName: resolvedName,
         });
-        continue;
       }
 
       // frontmatter 扩展字段通常来自不同 skill 生态的元信息。
@@ -985,11 +1011,13 @@ async function discoverSkills(params: {
 async function collectSkillMarkdownPaths(
   rootPath: string,
   diagnostics: SkillDiagnostic[],
+  stopAtSkill = false,
 ): Promise<string[]> {
   // 复用共享的有界遍历：支持分组目录，但排除 node_modules 等内容目录、限制深度、对软链按 realpath 去重，
   // 避免 Windows junction / 巨型依赖目录把单次扫描放大到数十秒。
   const discovered = new Set<string>();
   for await (const skillPath of walkSkillMarkdownPaths(rootPath, {
+    stopAtSkill,
     onError: (path, error) => {
       diagnostics.push({
         code: "skill_scan_failed",

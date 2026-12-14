@@ -1,5 +1,9 @@
-import type { RuntimeInputPresentation } from "@zcode/contracts";
-import { createModelId, createModelProviderId } from "@zcode/contracts";
+import type { RuntimeInputPresentation, ToolSearchDelivery } from "@zcode/contracts";
+import {
+  createModelId,
+  createModelProviderId,
+  providerReplayPartMetadata,
+} from "@zcode/contracts";
 import { SessionEventType, createPartId, traceContextToLogContext } from "../deps.js";
 import { withConversationQuotes } from "../helpers/conversation-quotes.js";
 import type {
@@ -9,6 +13,7 @@ import type {
   MessagePart,
   MessageVisibility,
   Model,
+  ModelTextContentBlock,
   SessionId,
   SessionProjection,
   SessionStorePort,
@@ -57,6 +62,7 @@ export async function persistUserPrompt(
     intent?: TurnInputIntentMetadata;
     /** 冷恢复所需的执行语义；不能只存在于 live TurnStarted。 */
     executionKind?: TurnExecutionKind;
+    goalBoundary?: import("@zcode/contracts").StableForkGoalBoundaryMetadata;
     /** 引擎附加文本的起点；同样为冷恢复而存。 */
     epilogueStart?: number;
   },
@@ -88,11 +94,14 @@ export async function persistUserPrompt(
       providerVisibility: "visible",
       transcriptVisibility: "visible",
     },
-    anchor: buildProjectionAnchor(
-      traceContext,
-      "realUser",
-      options?.intent?.sourceCommandId ?? options?.sourceCommandId,
-    ),
+    anchor: {
+      ...buildProjectionAnchor(
+        traceContext,
+        "realUser",
+        options?.intent?.sourceCommandId ?? options?.sourceCommandId,
+      ),
+      ...(options?.goalBoundary ? { goalBoundary: options.goalBoundary } : {}),
+    },
     system: this.config.systemPrompt,
     tools,
     ...(options?.inputPresentation ||
@@ -291,10 +300,13 @@ export async function persistAssistantMessage(
   created: number,
   update:
     | {
+        toolSearchDelivery?: ToolSearchDelivery;
         completed?: number;
         error?: { name: string; data?: Record<string, unknown> };
         finish?: string;
         tokens?: ReturnType<typeof toTokenUsageInfo>;
+        /** 这一步来自签名修复后的重试；写进 metadata，冷恢复后投影继续去掉修复前的签名块。 */
+        signedReasoningReset?: boolean;
       }
     | undefined,
   traceContext: TraceContext,
@@ -316,6 +328,9 @@ export async function persistAssistantMessage(
       id: messageID,
       sessionID: this.sessionId,
       role: "assistant",
+      ...(update?.toolSearchDelivery
+        ? { metadata: { toolSearchDelivery: update.toolSearchDelivery } }
+        : {}),
       time: {
         created,
         completed: update?.completed,
@@ -345,6 +360,8 @@ export async function persistAssistantMessage(
         transcriptVisibility: "visible",
       },
       anchor: buildProjectionAnchor(traceContext),
+      // 同一条消息每次保存都是整行覆盖；完成时必须带上标记，不能只在某次中间保存里写。
+      ...(update?.signedReasoningReset ? { metadata: { signedReasoningReset: true } } : {}),
     },
     traceContext,
   );
@@ -385,6 +402,42 @@ export async function persistPart(
     partType: input.type,
     status: "completed",
   });
+}
+
+/**
+ * 每个文字块写一个 text part，冷恢复与 live 一样一块一行；空块不写。
+ * 没有 textBlocks 时（旧路径）整段文字写成一个不带序号的 part。
+ */
+export async function persistTextBlockParts(
+  runtime: AgentRuntimeInternal,
+  input: {
+    messageId: MessageId;
+    textBlocks: readonly ModelTextContentBlock[] | undefined;
+    text: string;
+    time: { start: number; end: number };
+  },
+  traceContext: TraceContext,
+): Promise<void> {
+  const textBlocks = input.textBlocks ?? [{ type: "text" as const, text: input.text }];
+  for (const block of textBlocks) {
+    if (block.text.length === 0) continue;
+    await runtime.persistPart(
+      {
+        id: createPartId(),
+        sessionID: runtime.sessionId,
+        messageID: input.messageId,
+        type: "text",
+        text: block.text,
+        ...(block.blockIndex !== undefined ? { blockIndex: block.blockIndex } : {}),
+        // 只有 Gemini 签名会写入；其他 Provider 的 text part 仍不带 metadata，存储内容不变。
+        ...(block.providerReplay
+          ? { metadata: providerReplayPartMetadata(block.providerReplay) }
+          : {}),
+        time: { ...input.time },
+      },
+      traceContext,
+    );
+  }
 }
 
 function buildPersistedContextSnapshot(envInfo: EnvInfo | undefined):

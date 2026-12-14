@@ -1,17 +1,18 @@
-import { useMemo, useState } from "react";
-import { Clock, Ellipsis, FolderMinus, FolderX, Pin } from "lucide-react";
+import { useState } from "react";
+import { Clock, Ellipsis, FolderMinus, FolderX, Pencil, Pin } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import { Checkbox } from "@/components/ui/checkbox.js";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu.js";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip.js";
 import { cn } from "@/components/lib/utils.js";
 import { REMOTE_KIND_PRESENTATION } from "@/remote-connection/RemoteConnectionTags.js";
-import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { useRelativeTime, useZCodeIntl } from "@/i18n/IntlProvider.js";
 import {
   formatCountMessage,
   type ProjectManagementRow,
@@ -23,27 +24,6 @@ import type { RemoteProjectHost, VirtualProject } from "@/project-sidebar/contra
 export const PROJECT_MANAGEMENT_GRID = "md:grid-cols-[1rem_minmax(0,1fr)_8rem_4.75rem_7rem_1.5rem]";
 const TAG =
   "inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-ui-xs";
-
-const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
-  ["minute", 60_000],
-  ["hour", 3_600_000],
-  ["day", 86_400_000],
-  ["month", 30 * 86_400_000],
-  ["year", 365 * 86_400_000],
-];
-/** 「2 分钟前 / 昨天 / 6 个月前」：按最大可用单位取整，跟随当前语言。 */
-export function useRelativeTime() {
-  const { locale } = useZCodeIntl();
-  return useMemo(() => {
-    const format = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
-    return (timestamp: number, now = Date.now()) => {
-      const diff = Math.max(0, now - timestamp);
-      let unit = UNITS[0]!;
-      for (const candidate of UNITS) if (diff >= candidate[1]) unit = candidate;
-      return format.format(-Math.floor(diff / unit[1]), unit[0]);
-    };
-  }, [locale]);
-}
 
 export function DeviceTag({ host, label }: { host?: RemoteProjectHost; label?: string }) {
   const { intl } = useZCodeIntl();
@@ -142,6 +122,7 @@ export function ProjectManagementListRow({
   disabled,
   now,
   onCheckedChange,
+  onEdit,
   onRemove,
 }: {
   row: ProjectManagementRow;
@@ -149,6 +130,7 @@ export function ProjectManagementListRow({
   disabled: boolean;
   now: number;
   onCheckedChange(checked: boolean): void;
+  onEdit?(): void;
   onRemove(): void;
 }) {
   const { intl } = useZCodeIntl();
@@ -174,7 +156,7 @@ export function ProjectManagementListRow({
       data-project-id={project.id}
       data-host-id={project.hostId}
       className={cn(
-        "group/row grid grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-3 border-t border-border px-4 py-2.5 first:border-t-0 md:items-center md:py-2",
+        "group/row grid grid-cols-[1rem_minmax(0,1fr)_1.5rem] items-start gap-x-3 border-t border-border px-4 py-2.5 first:border-t-0 md:items-center md:py-2",
         PROJECT_MANAGEMENT_GRID,
       )}
     >
@@ -257,8 +239,8 @@ export function ProjectManagementListRow({
       >
         {lastActive}
       </span>
-      <div className="hidden md:block">
-        {removable ? (
+      <div>
+        {onEdit || removable ? (
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild>
               <Button
@@ -267,20 +249,29 @@ export function ProjectManagementListRow({
                 variant="ghost"
                 disabled={disabled}
                 aria-label={msg("rowActions", { name: project.name })}
-                className="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                className="md:opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
               >
                 <Ellipsis className="size-4" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                data-testid="project-management-row-remove"
-                variant="destructive"
-                onSelect={onRemove}
-              >
-                <FolderMinus className="size-4" />
-                {msg("removeOne")}
-              </DropdownMenuItem>
+              {onEdit ? (
+                <DropdownMenuItem data-testid="project-management-row-edit" onSelect={onEdit}>
+                  <Pencil className="size-4" />
+                  {intl.formatMessage({ id: "project.edit" })}
+                </DropdownMenuItem>
+              ) : null}
+              {onEdit && removable ? <DropdownMenuSeparator /> : null}
+              {removable ? (
+                <DropdownMenuItem
+                  data-testid="project-management-row-remove"
+                  variant="destructive"
+                  onSelect={onRemove}
+                >
+                  <FolderMinus className="size-4" />
+                  {msg("removeOne")}
+                </DropdownMenuItem>
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
         ) : null}

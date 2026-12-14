@@ -1,3 +1,4 @@
+import { committedToolSearchDelivery } from "./turn-output-token-continuation.js";
 import type { ToolSearchExecutionContext } from "@zcode/contracts";
 import { getTurnTools } from "./turn-tool-visibility.js";
 import { isOffPeakUserTakeover, refreshOffPeakTurnAfterTakeover } from "../off-peak/turn.js";
@@ -17,11 +18,13 @@ import {
 } from "../deps.js";
 import type { MessageId, ModelNetworkStatusEvent, ModelToolContract } from "../deps.js";
 import {
+  buildAssistantEntries,
   createRuntimeAssistantEntry,
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
 import {
   createProviderToolRoundEntries,
+  orderedAssistantHistoryBlocks,
   providerToolRoundsCompactGroupKey,
   withCompactGroupKey,
 } from "../provider-tool-rounds/contract.js";
@@ -50,6 +53,12 @@ import type {
 import type { AgentRuntimeInternal } from "../internal.js";
 import { executeToolCallsForModelStep } from "./turn-tools.js";
 import {
+  completeRepetitionGuardStep,
+  createModelStepRepetitionGuard,
+  recordRepetitionLoopFailure,
+  takePendingAnomalyGuardMarkers,
+} from "./turn-repetition-guard.js";
+import {
   captureAssistantPersistenceAnchor,
   finishModelStepWithoutToolCalls,
   persistCompletedAssistantStep,
@@ -57,6 +66,7 @@ import {
 } from "./turn-stop.js";
 import { createStreamingToolCoordinator } from "./streaming-tool-coordinator.js";
 import { persistCancelledStreamSnapshot } from "./cancelled-stream-persistence.js";
+import { persistTextBlockParts } from "./message-persistence.js";
 import {
   beginStartPlanBusyAdmissionRetryAttempt,
   createStartPlanBusyAutoRetryExhaustedError,
@@ -108,7 +118,7 @@ export async function runModelBackedTurnStep(
     latestRealUserMessageIndex?: number;
     messages: RunModelTextRequestOptions["messages"];
     sourceEntries: readonly (RuntimeMessageEntry | undefined)[];
-    recordedMessages: RunModelTextRequestOptions["messages"];
+    originEntries?: readonly (readonly RuntimeMessageEntry[])[];
     requestEntries: readonly RuntimeMessageEntry[];
     tools: ModelToolContract[];
     toolSearch?: ToolSearchExecutionContext;
@@ -154,7 +164,7 @@ async function runModelBackedTurnStepImpl(
     latestRealUserMessageIndex?: number;
     messages: RunModelTextRequestOptions["messages"];
     sourceEntries: readonly (RuntimeMessageEntry | undefined)[];
-    recordedMessages: RunModelTextRequestOptions["messages"];
+    originEntries?: readonly (readonly RuntimeMessageEntry[])[];
     requestEntries: readonly RuntimeMessageEntry[];
     tools: ModelToolContract[];
     toolSearch?: ToolSearchExecutionContext;
@@ -210,8 +220,7 @@ async function runModelBackedTurnStepImpl(
   const modelRequestEvent = this.createEvent(
     SessionEventType.ModelRequest,
     {
-      // 自动续写提示只属于本次请求，不应写入持久化的 ModelRequest 轨迹。
-      messages: options.recordedMessages,
+      messages: options.messages,
       providerId: String(model.providerId),
       modelId: String(model.modelId),
       querySource,
@@ -245,6 +254,9 @@ async function runModelBackedTurnStepImpl(
     }
   };
 
+  // model-anomaly-fallbacks.md §5：按请求创建；重发预算用完时为空实现。
+  const repetitionGuard = createModelStepRepetitionGuard(this, state);
+  const anomalyGuardMarkers = takePendingAnomalyGuardMarkers(state);
   let result: RuntimeModelTextResult;
   try {
     const baselineMaxOutputTokens = resolveNormalRequestMaxOutputTokens({
@@ -266,22 +278,40 @@ async function runModelBackedTurnStepImpl(
       latestRealUserMessageIndex: options.latestRealUserMessageIndex,
       messages: options.messages,
       sourceEntries: options.sourceEntries,
+      originEntries: options.originEntries,
       model,
       onStreamSnapshot: (snapshot) => {
         latestStreamSnapshot = snapshot;
       },
       onModelNetworkStatus: recordModelNetworkStatus,
-      onStreamReasoningDelta: (text) => streamingToolCoordinator.recordReasoningDelta(text),
-      onStreamTextDelta: (text) => streamingToolCoordinator.recordTextDelta(text),
-      onStreamToolCall: (toolCall) => streamingToolCoordinator.accept(toolCall),
+      onStreamReasoningDelta: (text) => {
+        streamingToolCoordinator.recordReasoningDelta(text);
+        repetitionGuard.onReasoningDelta(text);
+      },
+      onStreamTextDelta: (text) => {
+        streamingToolCoordinator.recordTextDelta(text);
+        repetitionGuard.onTextDelta(text);
+      },
+      onStreamToolInputDelta: (toolCallId, delta) => {
+        streamingToolCoordinator.recordToolInputDelta(delta);
+        repetitionGuard.onToolInputDelta(toolCallId, delta);
+      },
+      // 先检测再交给 coordinator：同一回复里第 5 个相同调用不应再被提前执行。
+      onStreamToolCall: (toolCall) => {
+        repetitionGuard.onToolCall(toolCall);
+        streamingToolCoordinator.accept(toolCall);
+      },
       streamRecovery: streamRecoveryRequest,
+      ...(anomalyGuardMarkers ? { anomalyGuardMarkers } : {}),
       tools: options.tools,
       toolSearchEnabled: options.toolSearch?.mode === "native",
       traceContext: modelTraceContext,
     });
     throwIfTurnAborted(state.turnAbortSignal);
+    completeRepetitionGuardStep(state);
   } catch (error) {
     let finalError = error;
+    const repetitionLoop = await recordRepetitionLoopFailure(this, state, error, modelTraceContext);
     await recordMainTurnModelUsage(this, state, {
       assistantMessageId,
       error: finalError,
@@ -295,12 +325,15 @@ async function runModelBackedTurnStepImpl(
     // 执行 Selection 的声明式退回必须先于同模型 stream recovery：明确归因到加速 provider/network
     // 边界的请求失败都要退回会话模型（spec §2.2）。若 recovery 在前，流中断后会先在加速模型上
     // 重试到预算耗尽，降级形同虚设。
-    const selectionFallbackMatch = matchExecutionSelectionFallback({
-      error: finalError,
-      executionProviderId: String(executionModelSelection.providerId),
-      selectionFallback: state.selectionFallback,
-      turnAborted: state.turnAbortSignal.aborted,
-    });
+    // 重复循环是模型输出问题，不是 provider/network 失败，不能触发执行 Selection 降级。
+    const selectionFallbackMatch = repetitionLoop
+      ? undefined
+      : matchExecutionSelectionFallback({
+          error: finalError,
+          executionProviderId: String(executionModelSelection.providerId),
+          selectionFallback: state.selectionFallback,
+          turnAborted: state.turnAbortSignal.aborted,
+        });
     const toolCallCountBeforeSelectionFallback = state.toolCallCount;
     const selectionFallbackResult = selectionFallbackMatch
       ? await applyExecutionSelectionFallback(this, state, {
@@ -348,6 +381,7 @@ async function runModelBackedTurnStepImpl(
         state.userMessageId,
         assistantCreatedAt,
         {
+          toolSearchDelivery: committedToolSearchDelivery(state.turnRequestState),
           completed: Date.now(),
           finish: "off_peak_request_replaced",
         },
@@ -400,6 +434,7 @@ async function runModelBackedTurnStepImpl(
         state.userMessageId,
         assistantCreatedAt,
         {
+          toolSearchDelivery: committedToolSearchDelivery(state.turnRequestState),
           completed: Date.now(),
           finish: "start_plan_admission_retry_discarded",
         },
@@ -462,6 +497,17 @@ async function runModelBackedTurnStepImpl(
       const modelRef = state.model
         ? { providerId: state.model.providerId, modelId: state.model.modelId }
         : undefined;
+      const orderedBlocks = orderedAssistantHistoryBlocks(latestStreamSnapshot);
+      if (orderedBlocks) {
+        // 有序快照与冷恢复共用 buildAssistantEntries；本地工具仍不进入（已知差异，见 spec）。
+        const entries = buildAssistantEntries({
+          blocks: orderedBlocks,
+          model: modelRef,
+          groupKey: providerToolRoundsCompactGroupKey(latestStreamSnapshot.providerToolRounds),
+        });
+        commitTurnRequestEntries(this, state.turnRequestState, entries);
+        if (entries.length > 0) recordModelHistoryRound(state);
+      }
       // 已收起的服务端内置工具轮在流中就已落盘，取消时同样要进入 live history。
       const providerRoundEntries = createProviderToolRoundEntries(
         latestStreamSnapshot.providerToolRounds,
@@ -469,7 +515,7 @@ async function runModelBackedTurnStepImpl(
         hasAssistantReasoningContent,
       );
       const hasCurrentRound = latestStreamSnapshot.text.length > 0 || reasoning.length > 0;
-      if (hasCurrentRound || providerRoundEntries.length > 0) {
+      if (!orderedBlocks && (hasCurrentRound || providerRoundEntries.length > 0)) {
         // 取消时 durable snapshot 已经持久化，但成功路径的 live history commit
         // 和 historyRoundCount 不会执行，导致当前进程与 cold resume 的 provider history 不一致。
         commitTurnRequestEntries(
@@ -510,6 +556,7 @@ async function runModelBackedTurnStepImpl(
       state.userMessageId,
       assistantCreatedAt,
       {
+        toolSearchDelivery: committedToolSearchDelivery(state.turnRequestState),
         completed: Date.now(),
         error: {
           name: finalError instanceof Error ? finalError.name : "UnknownError",
@@ -576,6 +623,17 @@ async function runModelBackedTurnStepImpl(
     state.modelResponse = buildAutomationCreateLimitFallback(state.input);
   } else if (state.automationCreateLimitReached && state.modelResponse.trim().length === 0) {
     state.modelResponse = buildAutomationCreateLimitFallback(state.input);
+  }
+  if (result.textBlocks && state.modelResponse !== result.text) {
+    // fallback 替换了模型文字：只保留一个 fallback 文字块，序号排在已有块之后，
+    // 写库与 live history 都读 result.textBlocks，两边保持一致。
+    result.textBlocks = [
+      {
+        type: "text",
+        text: state.modelResponse,
+        blockIndex: maxResultBlockIndex(result) + 1,
+      },
+    ];
   }
   const usage = result.usage ?? {};
   const responseLength = state.modelResponse.length;
@@ -696,6 +754,7 @@ async function runModelBackedTurnStepImpl(
         messageID: assistantMessageId,
         type: "reasoning",
         text: reasoning.text,
+        ...(reasoning.blockIndex !== undefined ? { blockIndex: reasoning.blockIndex } : {}),
         metadata: reasoning.providerOptions,
         time: {
           start: modelStartedAt,
@@ -705,22 +764,16 @@ async function runModelBackedTurnStepImpl(
       modelTraceContext,
     );
   }
-  if (state.modelResponse.length > 0) {
-    await this.persistPart(
-      {
-        id: createPartId(),
-        sessionID: this.sessionId,
-        messageID: assistantMessageId,
-        type: "text",
-        text: state.modelResponse,
-        time: {
-          start: modelStartedAt,
-          end: Date.now(),
-        },
-      },
-      modelTraceContext,
-    );
-  }
+  await persistTextBlockParts(
+    this,
+    {
+      messageId: assistantMessageId,
+      textBlocks: result.textBlocks,
+      text: state.modelResponse,
+      time: { start: modelStartedAt, end: Date.now() },
+    },
+    modelTraceContext,
+  );
 
   const cacheHit =
     querySource === "main_turn" ? recordMainTurnCacheHitUsage(this, result.usage) : undefined;
@@ -729,7 +782,7 @@ async function runModelBackedTurnStepImpl(
   const supportsTurnFileChanges = querySource === "main_turn" || querySource === "subagent";
   const fileChanges =
     supportsTurnFileChanges && toolCalls.length === 0
-      ? buildTurnFileChangeSummary(this.currentTurnFileChanges)
+      ? buildTurnFileChangeSummary(this.currentTurnFileChanges, String(state.userMessageId))
       : undefined;
   const modelCompleteEvent = this.createEvent(
     SessionEventType.ModelComplete,
@@ -796,7 +849,7 @@ async function runModelBackedTurnStepImpl(
     });
     if (assistantCommitted) recordModelHistoryRound(state);
     if (outputTokenContinuation === "continue") {
-      appendOutputTokenContinuation(state.turnRequestState);
+      await appendOutputTokenContinuation(this, state);
       state.reactiveCompactAttemptedInCurrentModelStep = false;
       state.turnMachine = new TurnMachineImpl(state.turnMachine.aggregateResults());
       return "output_continuation";
@@ -869,6 +922,20 @@ async function runModelBackedTurnStepImpl(
     streamedToolResults,
   });
   return toolStepResult;
+}
+
+function maxResultBlockIndex(result: RuntimeModelTextResult): number {
+  const indices = [
+    ...(result.reasoning ?? []),
+    ...(result.textBlocks ?? []),
+    ...(result.toolCalls ?? []),
+    ...(result.providerToolRounds ?? []).flatMap((round) => [
+      ...round.reasoning,
+      ...(round.textBlocks ?? []),
+      round.toolCall,
+    ]),
+  ].map((block) => block.blockIndex ?? -1);
+  return Math.max(-1, ...indices);
 }
 
 function buildAutomationCreateLimitFallback(input: string): string {

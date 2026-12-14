@@ -1,5 +1,5 @@
 import { SidebarNativeTooltip, ControlHintTooltip } from "@/ControlHintTooltip.js";
-import { RemoteIdentityHoverCard } from "@/project-sidebar/RemoteIdentityHoverCard.js";
+import { ProjectIdentityHoverCard } from "@/project-sidebar/ProjectIdentityHoverCard.js";
 import { remoteHostLabel } from "@/project-sidebar/RemoteHostSection.js";
 import { memo } from "react";
 import type { useSortable } from "@dnd-kit/sortable";
@@ -47,6 +47,7 @@ import { ProjectTaskRows } from "@/project-sidebar/ProjectTaskRows.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { resolveRemoteConnectionPresentation } from "@/lib/remoteConnectionPresentation.js";
 import { RemoteConnectionStateIcon } from "@/remote-connection/RemoteConnectionStateIcon.js";
+import { ManagedWorktreeCreatingRows } from "@/managed-worktrees/index.js";
 
 // 修复原因：memo 内容的内联默认对象/数组会在每次渲染时新建引用，触发引用稳定性门禁。
 const DEFAULT_AVAILABILITY: ProjectAvailability = { online: true };
@@ -64,6 +65,8 @@ export type ProjectNodeProps = {
   hasUnread?: boolean;
   additionalActions?: ProjectRowAction[];
   onCreate(): void;
+  /** 与 onCreate 同一路径打开项目草稿，就绪后调用 onReady；"创建 worktree 中"行用它展示创建记录。 */
+  onOpenProjectDraft(onReady: () => void): void;
   onViewFiles?(rootPath: string): void;
   onEdit(): void;
   onDelete(): void;
@@ -90,6 +93,7 @@ export const ProjectNodeContent = memo(function ProjectNodeContent({
   tasks,
   hasUnread = false,
   onCreate,
+  onOpenProjectDraft,
   onViewFiles,
   onEdit,
   onDelete,
@@ -176,9 +180,10 @@ export const ProjectNodeContent = memo(function ProjectNodeContent({
         ]
       : []),
   ];
+  // 单目录分支曾省略路径；统一展示完整 rootPath，让右键菜单始终明确文件目标。
   const files: ProjectRowAction[] = project.roots.map((root, index) => ({
     id: `files-${index}`,
-    label: project.roots.length > 1 ? `${showFiles} · ${root.rootPath}` : showFiles,
+    label: `${showFiles} · ${root.rootPath}`,
     icon: ListTree,
     run: () => onViewFiles?.(root.rootPath),
     disabled: Boolean(primaryRootDisabledReason) || !onViewFiles,
@@ -202,10 +207,9 @@ export const ProjectNodeContent = memo(function ProjectNodeContent({
     <>
       <ContextMenu modal={false}>
         {/* 标题区域不含行尾按钮，作为锚点时浮层会遮住操作；以整行边界定位，保留更多/新建入口可点击。 */}
-        <RemoteIdentityHoverCard
+        <ProjectIdentityHoverCard
           host={remoteHost}
           title={project.name}
-          projectName={project.name}
           deviceName={deviceLabel}
           paths={project.roots.map((root) => root.rootPath)}
           connectionError={diagnostics?.error}
@@ -228,8 +232,9 @@ export const ProjectNodeContent = memo(function ProjectNodeContent({
                   );
                 }
               }}
-              className="group/project-row ml-2 flex h-8 min-w-0 items-center gap-1 rounded-lg pr-1 hover:bg-surface-hover"
+              className="group/project-row mx-2 flex h-8 min-w-0 items-center gap-1 rounded-lg pr-1 hover:bg-surface-hover"
             >
+              {/* 修复原因：仅左侧外边距使标题背景向右多占 8px；左右统一留白，与任务行对齐。 */}
               {/* 标题仍可展开历史；失效提示仅绑定禁用的操作按钮，避免悬停整行也弹出。 */}
               <span className="flex min-w-0 flex-1 shrink-0">
                 <CollapsibleTrigger asChild>
@@ -258,12 +263,12 @@ export const ProjectNodeContent = memo(function ProjectNodeContent({
                           project.pinned && "group-hover/project-row:hidden",
                         )}
                       >
+                        {/* 远程项目的五态图标占用文件夹槽位，名称后不再重复显示。 */}
                         {remotePresentation ? (
                           <RemoteConnectionStateIcon presentation={remotePresentation} project />
                         ) : (
                           <ProjectFolderIcon
                             rootCount={project.roots.length}
-                            open={isOpen}
                             className="size-4 shrink-0 text-foreground-subtle"
                           />
                         )}
@@ -368,7 +373,10 @@ export const ProjectNodeContent = memo(function ProjectNodeContent({
                             </Button>
                           </DropdownMenuTrigger>
                         </ControlHintTooltip>
-                        <DropdownMenuContent align="end">
+                        <DropdownMenuContent
+                          align="end"
+                          className="max-w-(--radix-dropdown-menu-content-available-width)"
+                        >
                           <ProjectMenuItems actions={files} />
                         </DropdownMenuContent>
                       </DropdownMenu>
@@ -402,16 +410,22 @@ export const ProjectNodeContent = memo(function ProjectNodeContent({
               </div>
             </div>
           </ContextMenuTrigger>
-        </RemoteIdentityHoverCard>
+        </ProjectIdentityHoverCard>
         {/* 非模态菜单只负责导航，避免退出动画与编辑弹窗交错后残留指针锁。 */}
-        <ContextMenuContent>
+        {/* 完整路径可能比窄屏更宽；按浮层可用宽度收口，再由文件项换行，避免裁掉目标目录。 */}
+        <ContextMenuContent className="max-w-(--radix-context-menu-content-available-width)">
           <ProjectMenuItems actions={contextActions} context />
         </ContextMenuContent>
       </ContextMenu>
       {/* 直接条件卸载曾跳过收起动画；复用旧侧栏的受控高度/透明度生命周期。 */}
       <CollapsibleContent data-testid="virtual-project-tasks">
-        {/* 原因：旧任务文字的 34px 缩进外只需 8px 留白，空态与项目名称保持对齐。 */}
-        <div className="pl-2 pt-1">
+        {/* 修复原因：仅左侧留白使项目任务比置顶任务向右多占 8px；统一左右留白，对齐行背景和时间。 */}
+        <div className="px-2 pt-1">
+          {/* 正在新 worktree 中启动的任务排在真实任务前面（docs/git/worktree.md §3.3）。 */}
+          <ManagedWorktreeCreatingRows
+            projectId={project.id}
+            onOpenProjectDraft={onOpenProjectDraft}
+          />
           <ProjectTaskRows tasks={tasks} onSelect={onSelect} refresh={refresh} />
         </div>
       </CollapsibleContent>
@@ -434,7 +448,10 @@ function ProjectMenuItems({
       key={action.id}
       disabled={action.disabled}
       data-testid={`virtual-project-${context && (action.id.startsWith("files-") || action.id === "create-task") ? "context-" : ""}${action.id}`}
-      className={action.destructive ? "text-destructive" : undefined}
+      className={cn(
+        action.destructive && "text-destructive",
+        action.id.startsWith("files-") && "break-all",
+      )}
       onSelect={action.run}
     >
       {action.icon ? <action.icon className="size-4 shrink-0" aria-hidden="true" /> : null}

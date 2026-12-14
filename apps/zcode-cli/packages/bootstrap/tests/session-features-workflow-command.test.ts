@@ -69,6 +69,19 @@ async function featureEntries(
 }
 
 describe("`/workflow` 展开时打 workflow_cmd", () => {
+  it("prose 请求不打；`/workflow` 那一轮的首个请求就带上，之后保持，并落 entry", async () => {
+    await withApp({ dynamicWorkflowEnabled: true }, async ({ app, seen, sessionStore }) => {
+      await app.submitPrompt("hello");
+      await app.submitPrompt("use a workflow to ship it");
+      await app.submitPrompt("/workflow ship it");
+      await app.submitPrompt("thanks");
+      expect(seen).toEqual([undefined, undefined, ["workflow_cmd"], ["workflow_cmd"]]);
+      expect(await featureEntries(sessionStore, app.sessionId)).toEqual([
+        { features: ["workflow_cmd"] },
+      ]);
+    });
+  });
+
   it("首轮就是 `/workflow`：打点先于会话落盘，entry 由首次持久化补写", async () => {
     await withApp({ dynamicWorkflowEnabled: true }, async ({ app, seen, sessionStore }) => {
       await app.submitPrompt("/workflow ship it");

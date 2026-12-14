@@ -76,7 +76,7 @@ export interface ModelRequestAdmissionTicket extends ModelStatusSink {
  *
  * 端口绑定在 runtime 的模型工厂上：runtime 交出的每一个模型句柄——turn step、工具内部
  * 的模型调用、压缩、标题 sidecar——都带它；缺席即不设闸门（runner 行为逐字不变）。主代理拿的是
- * 治理器的 observer 实现：`tryAcquire` 总命中、只喂信号。
+ * 治理器的 observer 实现：`tryAcquire` 总命中、只喂信号，重试时经 `retryCooldownMs` 参考冷却。
  */
 export interface ModelRequestAdmission {
   /** 同步快路径：闸门开着且无人排队即给票；否则 undefined，runner 转 `acquire` 并报排队。 */
@@ -85,6 +85,14 @@ export interface ModelRequestAdmission {
     model: ModelRequestTarget;
     signal?: AbortSignal;
   }): Promise<ModelRequestAdmissionTicket>;
+  /**
+   * 重试前至少还要等多久（ms）：这个模型身份上剩余的限流冷却，没有即 0。runner 只在**重试**的退避里读它，
+   * 等待取 `max(本地退避, 这个值)`（冷却部分封顶 5 分钟），首次请求不读。
+   *
+   * 只有主代理的 observer 实现：它不排队、不在闸门上等冷却，重试却不该在冷却期里白白撞墙。排队准入的端口
+   * 不实现——它们的重试会在 `acquire` 里等到冷却结束，再在退避里等一遍就是重复等待。
+   */
+  retryCooldownMs?(input: { model: ModelRequestTarget }): number;
 }
 
 /**
@@ -187,6 +195,12 @@ interface ModelNetworkStatusBase {
   responseHeaderCount?: number;
   modelCall?: ResolvedModelApiCallObservation;
 }
+
+/**
+ * 模型异常兜底触发的请求标记，写入 `x-zcode-anomaly-guard` header 供线上统计识别
+ * （docs/design/v2/loop/model-anomaly-fallbacks.md §4.3、§5）。
+ */
+export type ModelAnomalyGuardMarker = "repetition_loop_resend" | "repeated_tool_result_reminder";
 
 export interface ModelStreamRecoveryStatus {
   attemptId: string;
@@ -346,6 +360,13 @@ export interface ModelToolCall {
   name: string;
   input: unknown;
   providerExecuted?: boolean;
+  /** 本次模型响应内的块到达序号，与 text / reasoning 块共用序号空间；旧数据可缺失。 */
+  blockIndex?: number;
+  /**
+   * Provider 要求原样回传的不透明数据，只含 `google` 命名空间（Gemini thoughtSignature）。
+   * 其他 Provider 的 metadata 不进入这里，避免改变已有协议的回放请求；见 google-gemini-protocols.md §4。
+   */
+  providerReplay?: Record<string, unknown>;
 }
 
 export type AttachmentKind = "local_file" | "resource" | "inline";
@@ -358,18 +379,29 @@ export interface AttachmentRef {
   mimeType?: string;
   sizeBytes?: number;
   sha256?: string;
+  /** PDF 的页数；只有用户附件 PDF 块带有，缺失表示未知。 */
+  pageCount?: number;
   placeholder?: string;
 }
 
 export interface ModelTextContentBlock {
   type: "text";
   text: string;
+  /** assistant 块到达序号，只用于请求投影排序，不进入 provider 请求。 */
+  blockIndex?: number;
+  /**
+   * Provider 要求原样回传的不透明数据，只含 `google` 命名空间（Gemini thoughtSignature）。
+   * 其他 Provider 的 metadata 不进入这里，避免改变已有协议的回放请求；见 google-gemini-protocols.md §4。
+   */
+  providerReplay?: Record<string, unknown>;
 }
 
 export interface ModelReasoningContentBlock {
   type: "reasoning";
   text: string;
   providerOptions?: Record<string, unknown>;
+  /** assistant 块到达序号，只用于请求投影排序，不进入 provider 请求。 */
+  blockIndex?: number;
 }
 
 export interface ModelImageContentBlock {
@@ -432,12 +464,58 @@ export interface ModelInputMessage {
   isError?: boolean;
   providerId?: ModelProviderId;
   modelId?: ModelId;
+  /**
+   * 这条 assistant 由一次签名修复后成功的请求产出：它之前的已签名/redacted reasoning
+   * （OpenAI Responses 为加密推理）已被服务端判为失效，之后的请求投影一律不再发送
+   * （见 anthropic-reasoning-history-replay.md、openai-responses-tool-continuation-boundary.md）。
+   */
+  signedReasoningReset?: boolean;
+}
+
+/** Text / Tool Part 的 metadata 中保存 providerReplay 的键；见 google-gemini-protocols.md §4.3。 */
+export const PROVIDER_REPLAY_PART_METADATA_KEY = "providerReplay";
+
+/** 从 Part.metadata 读取 providerReplay；不是对象时视为没有。 */
+export function providerReplayFromPartMetadata(
+  metadata: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  const value = metadata?.[PROVIDER_REPLAY_PART_METADATA_KEY];
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** 生成写入 Part.metadata 的片段；没有 providerReplay 时返回空对象，已有协议写入内容不变。 */
+export function providerReplayPartMetadata(
+  providerReplay: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  return providerReplay ? { [PROVIDER_REPLAY_PART_METADATA_KEY]: providerReplay } : {};
 }
 
 export function modelMessageContentToText(content: ModelMessageContent): string {
   if (typeof content === "string") return content;
 
   return content.map(modelMessageContentBlockToText).filter(Boolean).join("\n\n");
+}
+
+/**
+ * blockIndex 是否合法（非负整数）。库、runtime、请求投影判定"有序"都用它，三层结论才一致。
+ * 见 apps/zcode-cli/docs/design/v2/model/assistant-block-order.md。
+ */
+export function isBlockIndex(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * 每一项的序号都合法（isBlockIndex）时，返回按序号稳定排序的新数组；
+ * 有任何一项缺失或非法时返回 undefined，由调用方决定退回哪种顺序。
+ */
+export function sortByCompleteIndex<T>(
+  items: readonly T[],
+  indexOf: (item: T) => unknown,
+): T[] | undefined {
+  if (!items.every((item) => isBlockIndex(indexOf(item)))) return undefined;
+  return [...items].sort((left, right) => (indexOf(left) as number) - (indexOf(right) as number));
 }
 
 export function modelMessageContentBlockToText(block: ModelMessageContentBlock): string {
@@ -730,6 +808,8 @@ export interface ModelToolResult {
 
 export interface ModelTextResult {
   text: string;
+  /** 按到达顺序的文字块，每块带 blockIndex；`text` 仍是所有文字块直接拼接。 */
+  textBlocks?: ModelTextContentBlock[];
   finishReason: string;
   usage: ModelUsage;
   reasoning?: ModelReasoningContentBlock[];
@@ -737,6 +817,8 @@ export interface ModelTextResult {
   toolResults?: ModelToolResult[];
   sources?: ModelSource[];
   providerMetadata?: Record<string, unknown>;
+  /** 本次结果来自签名修复后的重试：调用方要在产出的 assistant 上记 signedReasoningReset。 */
+  signedReasoningReset?: boolean;
 }
 
 export type ModelStreamEvent =
@@ -779,15 +861,21 @@ export type ModelStreamEvent =
   | {
       type: "text_start";
       id: string;
+      /** 只含 `google` 命名空间的回放数据；流式下 Gemini 把文字签名放在 start / delta 上。 */
+      providerReplay?: Record<string, unknown>;
     }
   | {
       type: "text_delta";
       id?: string;
       text: string;
+      /** 同 text_start.providerReplay；可能出现在空文字 delta 上。 */
+      providerReplay?: Record<string, unknown>;
     }
   | {
       type: "text_end";
       id: string;
+      /** 只含 `google` 命名空间的回放数据，语义同 ModelTextContentBlock.providerReplay。 */
+      providerReplay?: Record<string, unknown>;
     }
   | {
       type: "reasoning_start";
@@ -840,6 +928,8 @@ export type ModelStreamEvent =
       finishReason: string;
       providerMetadata?: Record<string, unknown>;
       usage: ModelUsage;
+      /** 同 ModelTextResult.signedReasoningReset。 */
+      signedReasoningReset?: boolean;
     }
   | {
       type: "error";
@@ -876,6 +966,7 @@ const attachmentRefJsonSchema = {
     mimeType: { type: "string" },
     sizeBytes: { type: "number" },
     sha256: { type: "string" },
+    pageCount: { type: "integer", minimum: 1 },
     placeholder: { type: "string" },
   },
 } satisfies JsonSchema;
@@ -898,6 +989,8 @@ const modelMessageContentBlockJsonSchema = {
       properties: {
         type: { enum: ["text"] },
         text: { type: "string" },
+        blockIndex: { type: "integer", minimum: 0 },
+        providerReplay: { type: "object" },
       },
     },
     {
@@ -908,6 +1001,7 @@ const modelMessageContentBlockJsonSchema = {
         type: { enum: ["reasoning"] },
         text: { type: "string" },
         providerOptions: { type: "object" },
+        blockIndex: { type: "integer", minimum: 0 },
       },
     },
     {
@@ -994,6 +1088,7 @@ export const modelInputMessageJsonSchema = {
     isError: { type: "boolean" },
     providerId: { type: "string", minLength: 1 },
     modelId: { type: "string", minLength: 1 },
+    signedReasoningReset: { type: "boolean" },
   },
 } satisfies JsonSchema;
 

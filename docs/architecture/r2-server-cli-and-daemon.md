@@ -336,6 +336,12 @@ staging 由 `packages/zcode-server-cli/src/packaging/stage.ts` 实现，
   external 配置。staging 继续通过产物中的裸模块引用收集 `yazl` 的生产依赖闭包。
   `tsupConfig.test.ts` 使用实际 tsup 配置构建并在独立 Node 进程执行
   `server-cli.js --version --json`，防止只验证源码或模拟发行布局而漏掉入口加载错误。
+- `@larksuiteoapi/node-sdk` 同样必须外置：其内部 CommonJS 依赖会 `require` Node 内置模块，
+  内联进 ESM bundle 后首次初始化即抛 `Dynamic require ... is not supported`；esbuild 的懒初始化
+  包装只执行一次，之后重试拿到半初始化模块，表现为 `EventDispatcher is not a constructor`。
+  产物中保留裸 `import("@larksuiteoapi/node-sdk")`，staging 据此从 workspace 根 `node_modules`
+  收集与 Desktop 同源的 SDK 及其闭包。`tsupConfig.test.ts` 断言实际 Core 产物不内联 SDK，
+  且该包出现在产物扫描结果中。
 - `node-pty` 复制时剔除 `build/`（本机编译产物，交叉打包时会被 loadNativeModule 优先加载导致
   错误架构崩溃），只保留目标平台 `prebuilds/<os>-<arch>/`；darwin 保留官方 `pty.node` 与
   `spawn-helper`；
@@ -389,7 +395,7 @@ productVersion 报告 App 版本，而不是 CLI 包版本。注入点只能在 
 
 ```text
 ~/.zcode/server/
-├── releases/<version>-<target>-<sha12>/
+├── releases/<version>-<target>-<sha12>/   # 更新成功后只保留 current 与上一个 release
 │   ├── runtime/
 │   ├── bin/
 │   └── manifest.json
@@ -428,16 +434,25 @@ descriptor 不随 release archive 打包，而是在 `serve --daemon` 注册时�
 恢复旧 pointer，临时目录和半成品缓存会被清理。
 
 完整 archive 安装与组件增量组装必须复用同一个 immutable promote 语义：`incoming` 只能 rename 到
-不存在的目标；目标已存在时按该目录自己的 `.release-integrity.json` 判定三种结论（2026-10-24，A2）：
+不存在的目标；目标已存在时按该目录自己的 `.release-integrity.json` 判定三种结论（2026-10-24，A2；
+2026-11-24 记录缺失或无法解析改判为损坏副本）：
 
 | 已存在目标                                                                        | 结论     | 处理                                                                                                                                |
 | --------------------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | 完整性记录的 archive SHA、内容 hash、target、version 与本次一致，整树 hash 也一致 | 复用     | 不移动、不覆盖（inode 不变）                                                                                                        |
 | 完整性记录与本次一致，但整树 hash、`manifest.json` 或读取结果偏离记录             | 损坏副本 | 先 rename 到同目录 `.damaged-<releaseId>-<pid>-<uuid>`，再 rename 已校验的 incoming；第二步失败则移回并报告原错误；最后清理隔离目录 |
-| 完整性记录缺失、无法解析，或指向别的身份（含 umask 造成的 mode 差异）             | 冲突     | 失败，目录保持原样                                                                                                                  |
+| 完整性记录缺失、读取失败或不是可解析的 JSON 对象                                  | 损坏副本 | 同上                                                                                                                                |
+| 完整性记录可解析，但指向别的身份（含 umask 造成的 mode 差异）；目标不是目录       | 冲突     | 失败，目录保持原样                                                                                                                  |
 
 损坏副本的判定依据是：目录自己的记录与本次已校验 archive 的身份相同，说明它本应与 incoming 逐字节
-一致；替换后的内容正是记录描述的内容，不是“发布另一份内容”。所有 promote 调用方都持有
+一致；替换后的内容正是记录描述的内容，不是“发布另一份内容”。
+
+记录缺失或无法解析同样判为损坏副本（ZCT-2125034051092520960、ZCT-2125011590045523968）：记录在 rename
+之前就写入 incoming，任何正常 promote 出的目录（含 race 分支里并发发布者的目录）从出现起就带着可解析的
+记录，所以同名目录没有可读记录不是合法状态，只能来自损坏（断电后 fsck、外部删除等）。这类损坏不会只
+放过记录文件；旧规则把它判为冲突，同一 archive 重装永远失败，用户只能手动删除 `releases/<releaseId>`。
+目录名 `<version>-<target>-<archiveSha 前 12 位>` 本身声明了身份，incoming 已按完整 archive SHA 校验，
+替换进去的正是目录名声明的内容。记录能解析但字段不同才是身份冲突，仍然失败。所有 promote 调用方都持有
 `run/update.lock`，同一 server root 不会并发修复。POSIX 上已打开文件的进程不受目录 rename 影响；
 Windows 上目录被占用时 rename 报错，结果仍是失败。rename 后发现目标已被并发发布者创建（race 分支）时
 只允许复用，不做修复。无论复用、修复还是失败，未 promote 的 `incoming` 都必须清理。禁止为了发布新
@@ -453,6 +468,27 @@ Windows 上目录被占用时 rename 报错，结果仍是失败。rename 后发
 [远程设备体验规格](remote-device-connection-ux-spec.md#重新安装远端服务rdri-012026-10-24)）；运行中不做完整性校验，
 probe 也不读 release 内容。修复逻辑随 archive 内的 bootstrap CLI 生效，只能修复该版本及以后版本的损坏副本；
 更早版本的损坏副本由升级到不同版本恢复（新 releaseId 不与旧目录冲突）。
+
+**旧 release 回收（2026-11-03）**：每次换代都会新增一个完整 release（解压后约 300MB 以上），此前从不回收，
+远端磁盘随版本线性增长。`zcode update` 成功后，`releases/` 只保留两个 release：`current.json` 指向的
+release，以及本次被替换的上一个 release（失败回滚与「将远端切换到旧版本」的复用目标）；`pending.json`
+仍引用的目录同样保留。
+
+- 时机：只在 `zcode update` 持有 `run/update.lock`，`current.json` 已切换，并且 daemon handoff 已收敛
+  （daemon 离线时为指针已切换）之后执行。running-task guard、安装失败、handoff 回滚、首装和重装同一
+  release（未换代）都不回收。
+- 范围：只处理 `releases/` 下的非隐藏目录。`.incoming-*`、`.damaged-*` 和未知文件不动。任一保留项无法
+  解析为 `releases/` 的直接子目录时，跳过整次回收。
+- 删除：先把目录 rename 为同目录的 `.pruning-<releaseId>-<uuid>`，再递归删除。中断时只留下隐藏目录，
+  不会留下与 releaseId 同名的半目录，因此不会让之后重装同一 release 误判为冲突。下次回收一并删除残留的
+  `.pruning-*`。
+- 失败：回收是收尾动作。单项失败（如 Windows 目录被占用）只写 warn 日志，update 仍返回成功。
+
+```text
+update.lock ─ install ─ 切换 current ─ handoff 收敛 ─┬─ 失败/回滚/未换代 → 不回收
+                                                     └─ 成功换代 → 保留 {current, previous, pending}
+                                                                   其余 releases/<id> → rename .pruning-* → rm
+```
 
 更新回滚必须先收口未就绪的新 Core，再恢复旧 pointer 并启动旧 release；超时但仍存活的 Core
 不得与回滚后的旧 Core 并存：
@@ -501,6 +537,23 @@ stale 由下一任接管）；否则晚到的 Supervisor 会与 update 回滚等
 - 等待失败（ready 超时、fallback Supervisor 早退、复用 `starting` 超时）时，若本次启动写过的状态
   （status.json 的 `updatedAt` 晚于启动前基线，或复用时 control 的实时状态）存在，错误在原句后追加
   `(state=<state>, last exit: <lastExitReason>)`。启动前的旧快照不能冒充本次原因。
+- 本次启动没有写过状态（上一条无详情可追加）时，按顺序追加 CLI 已掌握的下列事实，彼此以 `; ` 分隔、整体放在
+  原句后的括号内；每项只来自本次启动或实时状态，查不到的项省略，三项都没有时保留原文案（2026-11-03，
+  ZCT-2117253090228297728 与 ZCT-2117275161536565248：A 组每次只有 `Timed out waiting for Server ready`，C 组只有
+  `exited before ready (code=1)`，真正的原因在远端，且远端材料拿不到）：
+  1. `running supervisor: state=<state>[, last exit: <lastExitReason>]`：开始时 control 报告了现有 Supervisor，
+     本次却没有复用它（例如 `crash-loop-stopped`，见 R3-ISSUE-031）。这是 control 的实时状态，不是旧快照。
+  2. `supervisor: <message>`：Supervisor 在写出第一份状态之前失败（读取 current、安装归属检查、取 data-root 锁）时，
+     先把错误摘要写入 `run/supervisor-startup-failure.json`（`{pid, version, at, message}`，`message` 截断到
+     300 字符）再退出；CLI 只采用 `at` 不早于本次 `serve --daemon` 开始时刻的记录。失败的实例不持有锁，
+     不能写 `status.json`，所以使用独立文件；该文件只用于诊断，任何状态判断都不读它，写入失败不改变退出码。
+     fallback 方式拉起的 Supervisor 仍以 `stdio: ignore` 启动：把它的输出接到 CLI 的管道上，CLI 退出后常驻进程
+     下一次写日志会遇到 EPIPE 而退出。
+  3. `service: <状态>`：仅 OS service 模式，等待失败后查询一次，2 秒超时，查询失败不追加。systemd 为
+     `systemctl --user show <unit> --property=ActiveState,SubState,Result,ExecMainStatus,NRestarts` 的结果
+     （例如 `ActiveState=failed SubState=failed Result=exit-code ExecMainStatus=1 NRestarts=5`），可区分无法执行、
+     被信号或 OOM 结束、重启次数耗尽和进程仍在但不响应；launchd 为 `launchctl list <label>` 中的 `PID` 与
+     `LastExitStatus`。不读 journal：用户服务的 journal 在不少系统上当前用户无权读取，内容也更难脱敏。
 - 只增加错误详情：错误首句、等待预算、退出码、重试与回收行为都不变。
 - 错误类别不随详情改变：CLI 的 `--json` 结果按原首句带公开码（超时为 `remote-connection-timeout`，早退为
   `remote-connection-unknown`，与追加详情前 Desktop 按文本的判定一致），Desktop `ensureDaemon` 优先使用该码。
@@ -512,6 +565,45 @@ Core ── exit ───> 旧：lastExitReason = "core exited code=1 signal=no
                   新：lastExitReason = "core exited code=1 signal=none: <fatal>"
 CLI 等待失败 ──> 旧："Timed out waiting for Server ready"
                 新："Timed out waiting for Server ready (state=crashed, last exit: core exited …: <fatal>)"
+
+本次未写状态 ──> 新："Timed out waiting for Server ready (running supervisor: state=crash-loop-stopped, last exit: …)"
+                    "ZCode Server daemon exited before ready (code=1 signal=none) (supervisor: Another ZCode Server
+                     instance is already running)"
+                    "Timed out waiting for Server ready (supervisor: …; service: ActiveState=failed … NRestarts=5)"
+```
+
+`update` 的 `apply-update` 因候选 Core 崩溃而失败时，同样必须带出崩溃原因（2026-11-25，
+ZCT-2125046248573526016：在线更新只返回 `Server Core failed while applying update`，桌面端、工单和
+远端都拿不到新 Core 为什么起不来）：
+
+- 由执行 `update` 的 CLI 追加，不改 Supervisor。在线更新时 Supervisor 是旧版本，执行命令的引导 CLI 才是
+  新版本；旧 Supervisor 的 control 错误不带区分码，CLI 只能按这一句原文识别。
+- 只在 Supervisor 报告候选 Core 崩溃（上面这一句）时追加。CLI 向同一 control endpoint 读一次 `status`，取
+  `state` 与 `lastExitReason`。该字段由候选 Core 的终态处理写入，回滚拉起旧 Core 并 ready 不清除它。
+- `state` 为 `ready`（回滚的旧 Core 已就绪）时，追加 `(last exit: <lastExitReason>)`，这是候选 Core 的原因。
+- `state` 不是 `ready` 时，追加 `(server state after rollback: <state>, last exit: <lastExitReason>)`。
+  `lastExitReason` 只有一个槽位：回滚拉起的旧 Core 也崩溃时它是旧 Core 的原因，旧 Core ready 超时时它是
+  `update-rollback`，`apply-update` 仍返回同一句崩溃原文。这时不能把它写成候选 Core 的原因；Server 已不在
+  服务这一事实也必须带出。
+- ready 超时（`Timed out waiting for Server Core ready`）不追加：候选 Core 由回滚停止，不更新该字段，读到的
+  可能是更早的原因。
+- `status` 读取失败或没有 `lastExitReason` 时保留原错误，不改变退出码、回滚和重试行为。
+- 追加详情时 `--json` 结果带公开码 `remote-install-failed`。这与追加前 Desktop 按 restart 阶段兜底得到的
+  类别一致；不带码时，详情里的 `permission denied`、`ECONNREFUSED` 等文本会让 Desktop 改报其他类别。
+
+```text
+旧 Supervisor ── apply-update ──> 候选 Core fatal → exit
+      │ lastExitReason = "core exited code=1 signal=none: <fatal>"，回滚拉起旧 Core（不清除）
+      └─ {ok:false, "Server Core failed while applying update"} ──> 引导 CLI
+引导 CLI ── status ──> state + lastExitReason
+      旧：{ok:false, error:"Server Core failed while applying update"}
+      新：{ok:false, code:"remote-install-failed",
+           error:"Server Core failed while applying update (last exit: core exited …: <fatal>)"}
+
+回滚拉起的旧 Core      status.state   lastExitReason        追加的详情
+  ready                ready          候选 Core 的原因      (last exit: …)
+  也崩溃               stopped        旧 Core 的原因        (server state after rollback: stopped, last exit: …)
+  ready 超时           stopped        update-rollback       (server state after rollback: stopped, last exit: update-rollback)
 ```
 
 `stop-failed` 时 Supervisor 保留锁和 control socket，直到收到下一次 `stop`。迟到的 `exit`/`close`
@@ -696,12 +788,20 @@ Workspace / Repo / User files
   启动永久报 `Another ZCode Server instance is already running`。容器重启不换内核，`boot_id` 不变，所以只有开机标识不够。
   锁记录 `processIdentity`，持锁进程身份一致才算存活：
 
-  | 锁记录                                                       | 判定                                                                                                 |
-  | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-  | PID 等于本进程                                               | 本进程当前持有该 `ownerToken` → active；否则 stale（重启前同 PID 的进程留下的锁）                    |
-  | 有 `processIdentity`                                         | 读取该 PID 当前的进程身份：进程不存在或身份不同 → stale；身份相同 → active；读不到身份 → 按 PID 判定 |
-  | 没有 `processIdentity`（旧版本写入，或写锁的平台读不到身份） | 按 PID 判定                                                                                          |
-  | 按 PID 判定                                                  | `kill(pid, 0)` 成功 → active；ESRCH、EPERM 等失败 → stale                                            |
+  | 锁记录                                                       | 判定                                                                                                               |
+  | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+  | PID 等于本进程                                               | 本进程当前持有该 `ownerToken` → active；否则 stale（重启前同 PID 的进程留下的锁）                                  |
+  | 有 `processIdentity`                                         | 读取该 PID 当前的进程身份：进程不存在、已退出未回收或身份不同 → stale；身份相同 → active；读不到身份 → 按 PID 判定 |
+  | 没有 `processIdentity`（旧版本写入，或写锁的平台读不到身份） | 按 PID 判定                                                                                                        |
+  | 按 PID 判定                                                  | Linux 上进程已退出未回收 → stale；否则 `kill(pid, 0)` 成功 → active；ESRCH、EPERM 等失败 → stale                   |
+  - 已退出未回收的进程（僵尸）不算存活（2026-11-03，ZCT-2117275161536565248）。Docker 容器的 PID 1 常是
+    `sleep infinity` 这类不回收子进程的程序：Supervisor 与 Core 非正常死亡后都成为 PID 1 名下的僵尸，
+    `/proc/<pid>/stat` 仍在、starttime 不变，`kill(pid, 0)` 也成功，旧判定把僵尸当成持锁者，新 Supervisor
+    每次报 `Another ZCode Server instance is already running` 并 exit 1，容器重启前设备一直连不上。僵尸已释放
+    全部 fd、端口与内存，不可能再持有锁。Linux 按 `/proc/<pid>/stat` 的状态字段判定：`Z`（僵尸）、`X`（已死）
+    视为进程不存在；带身份和不带身份的锁都适用。Node 主线程退出即进程结束，Supervisor 不会出现“主线程已退出、
+    其余线程仍在运行”的状态。probe 仍只用 `kill -0` 判断快照中的 Core PID，遇到僵尸 Core 时多一次失败的握手，
+    再按既有回退执行 `serve --daemon`，由新 Supervisor 接管锁。
   - 进程身份：Linux 为 `/proc/sys/kernel/random/boot_id` 加 `/proc/<pid>/stat` 的 starttime（内核启动以来的时钟滴答）；
     macOS 为 `LC_ALL=C TZ=UTC ps -o lstart= -p <pid>` 的启动时刻；其他平台读不到身份，按 PID 判定。
     `ps` 按调用进程的时区格式化启动时刻，必须固定 `TZ=UTC`（2026-10-22）。否则同一进程在不同时区下身份不同：

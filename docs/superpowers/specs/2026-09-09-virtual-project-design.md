@@ -182,16 +182,43 @@ CLI 侧已有一份多工作区草案 `apps/zcode-cli/docs/design/v2/multi-works
 
 显式新建、恢复或添加的项目在当前控制端所属展示区首位；本地和远程统一混排。偏好键为 (hostId, projectId)，重连、刷新、改名保留位置。置顶与普通区分离，拖动不改 pinned，不向远端写 position。
 
-唯一排序 owner 是 Host 项目仓库的 `projects.position`。在现有创建写事务中分配同 Host 的 `min(position) - 1`，该 Host 没有项目时为 0；不重排历史行，不按 UI 时间倒排，不在保存后再发一次 reorder。失败随同一事务回滚；串行 admission 下后提交的新建自然在前，读取及重启复用已持久化顺序。无 schema/迁移变更，本地与远端仓库共用该规则，桌面 continuous、手机 replayable 及 workspace 身份边界不变。
+Host 项目仓库在现有创建写事务中分配同 Host 的 `min(position) - 1`，该 Host 没有项目时为 0；不重排历史行，不按 UI 时间倒排，不在保存后再发一次 reorder。失败随同一事务回滚，串行 admission 下后提交的新建自然在前。Host 的 `projects.position` 提供首次展示和新项目批次的顺序；各控制端的既有侧栏偏好继续拥有手动显示顺序，不向远端回写。
+
+2026-11-04 新项目同步补充：桌面、手机收到权威目录后，按完整 `(hostId, projectId)` 识别本端排序记录中尚未出现的项目，将它们按目录返回顺序插到已记录项目之前。已记录项目之间的相对顺序完全保留，包括暂时离线、隐藏后重新出现的项目；重命名、普通刷新和重复快照不重新置前。首次加载没有排序记录时直接沿用目录顺序。显式创建端原有 `prepend` 继续用于当前操作，其他端不依赖此本地回调，也必须在刷新与重载后保持新项目在前。置顶与普通项目仍各自成区。
+
+此修复只改变共享侧栏偏好的合并规则，不同步各端完整手动顺序，不增加时间戳、定时器、服务字段或第二份项目状态；已有客户端记录过的项目不追溯重排。无 schema/迁移变更，本地与远端共用该规则，桌面 continuous、手机 replayable 及 workspace 身份边界不变。
 
 ```text
-保存新项目 → Host 原子分配首位 position 并写入 → readTree → 桌面 / Web / 手机列表
-手动拖拽 → 原 reorderProjects → 同一个 projects.position
+保存新项目 → Host 原子分配首位 position → 权威目录
+                                           ├→ 桌面：未记录项目前插 + 保留旧手动顺序
+                                           └→ 手机：未记录项目前插 + 保留旧手动顺序
+手动拖拽 → 当前控制端侧栏偏好；重复目录 / 离线恢复 → 保留已记录位置
 ```
 
-PRO01（accepted/pending）：已有项目时创建新项目，侧栏立即排首位，刷新后仍在首位；沿用 `ui-shell/manual-review/pending/project-native-directory-picker.test.ts` 的真实创建路径。仓库单测覆盖空库、连续创建、手动重排后新建、编辑/恢复保序以及不同 Host 隔离。不以本地 E2E 声称真实手机/远端传输已验证。
+2026-11-12 手机远控（Z.ai App）项目顺序补充：众测反馈桌面侧栏拖动排序后，手机远控项目列表前几项顺序对不上，刷新、重开远控都不变。根因是手动顺序只存在桌面 renderer 的侧栏偏好（`zcode-project-sidebar-preferences.order`，键为 `[hostId, projectId]`），手机 App 没有这份偏好，只能按 Host `position` 排（远端 Host 项目在前、本机项目按 position 升序），而拖动不写 position、也不发变更通知。
+
+本条不改变「不向远端回写 position」：远端 Host 的 `projects.position` 被连接同一 Host 的多个控制端共享，且不同 Host 的 position 不可比较，不能表达本地与远端混排。改为由桌面 renderer 上报显示投影：
+
+- 桌面目录 owner（`ProjectDirectoryProvider`，常驻，`isDesktop` 且首次读取完成后）把侧栏实际显示顺序（置顶区在前、普通区在后，本机与远端统一）经 `window-controller.setProjectDisplayOrder({ order: [{ hostId, projectId }] })` 上报。手机 Web 不上报。
+- Host 只接受 `desktop-continuous` attachment 的上报，手机 attachment 调用为空操作；顺序只存在 Window Host 内存，不落盘、不改 position。内容不变不处理；有手机 attachment 时广播一次 `state:projects`（手机 `window-project-changes` 与 broadcast 两条变化流都由它触发），复用手机「收到即重读」。
+- 手机 attachment 的 `project` / `window-project` 频道 `readTree` 在桌面上报过顺序后带顶层 `projectOrder`（完整列表，每个 Host 的 readTree 都带同一份，离线入口也能排到原位）；桌面自己的 readTree 不变。
+- 分组 / 时间线 / 未读视图不展示项目，手机始终使用项目视图的顺序。
+
+兼容：旧 App 忽略 `projectOrder`，行为不变；旧桌面不下发该字段，新 App 回退原排序；Host 重启后在 renderer 再次上报前同样回退。
+
+```text
+桌面拖动 → 侧栏偏好(localStorage) → ProjectDirectoryProvider.projects(置顶在前)
+        → window-controller.setProjectDisplayOrder → Window Host 内存顺序
+        → (有手机 attachment) broadcast state:projects → 手机重读 readTree(+projectOrder) → 按桌面顺序排
+```
+
+PRO01（accepted/pending）：已有项目时创建新项目，侧栏立即排首位，刷新后仍在首位；沿用 `workspace/projects/project-native-directory-picker.test.ts` 的真实创建路径。仓库单测覆盖空库、连续创建、手动重排后新建、编辑/恢复保序以及不同 Host 隔离。不以本地 E2E 声称真实手机/远端传输已验证。
 
 PRO01 验证：`desktop-e2e-20260915130441227-p90013-a508c06fba08fa3a` 1/1 通过，断言保存后与刷新后的实际项目行顺序；相关单测 8 文件 / 54 项通过，root/E2E typecheck、lint（0 errors / 47 既有 warnings）、相对 HEAD 架构检查通过。默认 staging 基线仍有开工前既存的 root resolver unmanaged-new-file；真实远端/手机链路及 Windows/Linux GUI 未复跑。保持 pending。
+
+PRO02：已有项目 A/B 的手动顺序与 Host 默认顺序不同；手机保存该既有顺序并保持 shared-host 连接。桌面新建 C 后，两端均显示 C 在前、A/B 相对位置不变；随后直接通过 Host 创建 D，验证两个接收端均将 D 前插。手机和桌面重载后顺序不变。浏览器回归另覆盖批量新增、重复目录、已知离线项目恢复和升级身份替换；不以浏览器模拟声明实体手机或远端操作系统已验证。
+
+2026-11-04 验证：旧实现的桌面/手机浏览器前插断言均失败；修复后浏览器回归 3/3、真实 Electron + 390px 触摸浏览器 shared-host 的 PRO02 1/1 通过。证据见[覆盖矩阵](../../testing/conversation-session-e2e-coverage-matrix.md)。实体手机、Windows/Linux GUI 和真实 SSH/WSL 未在本次重跑。
 
 ### 3.5 数据归属
 
@@ -441,6 +468,22 @@ CLI 消费点
                          ↓
                   Host 镜像后列表可见
 ```
+
+#### 4.3.1a Fork 的首次项目归属（2026-10-30）
+
+显式 fork 在 Host 首次接纳子会话时继承父会话当时的项目归属。同目录可以属于多个项目，不能以目录唯一匹配替代已知父会话的归属；父会话明确未归类时，子会话也保持 NULL。父子关系来自 CLI 持久事实，实时 sessions-index 与按 ID reconcile 均传递 `parentSessionId`，CLI 不接收项目 ID。
+
+Host 在子行首次写入的同一个事务内，以可信 hostId、workspaceKey 和 parentSessionId 读取父行并写入子行归属及首次判定位。已完成归属判定的行（包括 NULL）保持原值；重复摘要、ACK 重放、对账或重启不能覆盖用户后续移动。父行缺失、身份不符或所引用项目缺失时明确失败并回滚本次首次入库，不按目录猜项目、不把错误转换为已决定的 NULL。普通非 fork 发现继续使用既有唯一 root 规则；不改 cwd、CLI 时间、标题、置顶、归档或未读。旧版本已决定的空归属不批量重算，通过现有移动项目操作修复。
+
+```text
+CLI fork / 持久恢复 → 父子关系（summary / reconcile）
+  → Host 写事务：首次子行 + 同 Host/workspace 父归属 + 首次判定位
+  → 提交 → 列表广播 → 父项目内显示子行
+重复帧 / 重连 / 重启 → 已决定归属 → 保留用户组织操作
+桌面 continuous / 手机 replayable → 同一持库 Host 的首次接纳规则
+```
+
+验收 TSL41：A、B 共用一个目录，父会话属于 A；真实 fork 后立即断言子行 project_id=A、仅在 A 的 DOM 容器出现，不在 B 或未归类区。切走与重启后重复断言；手动移到 B 后再同步/恢复不得被拉回 A。父会话未归类、首次对账与实时摘要先后、父行缺失/身份隔离、重复首次接纳使用同一事务规则验证。测试保存持久归属和项目容器证据，不能只断言 workspace 下有记录或全页面存在任务行。
 
 项目归属与 roots 的唯一持久来源仍是 Host 的 app 库。Host 项目服务提供统一目录解析逻辑，供创建、显式恢复和 V4 冷恢复入口复用；CLI 只接收目录列表，不读取 app 库、不理解 project_id，也不新增普通任务的 roots 持久化副本或目录同步协议。新版 Host 在解析成功后显式传入数组（含 `[]`）；字段可选只为兼容旧调用，不能用省略参数掩盖查询失败。
 
@@ -905,11 +948,9 @@ D2 原生拖拽：task 行同时服务 workbench 复制和项目归属移动，d
 置顶项目名称右侧不再常显钉子。支持 hover 的设备上，鼠标进入项目行时，左侧原图标在同一个 `size-4` 槽位切换为 Pin，移出恢复当前文件夹或远程连接图标；未置顶项目和无 hover 的触屏保持原图标。通过 CSS 派生显示，不新增状态或改变标题展开、拖拽及菜单置顶操作。验收覆盖置顶／未置顶、移入／移出、多目录展开态、远程图标、深浅主题和窄屏，文字与操作按钮位置不跳动。
 
 2026-10-13 多目录图标：本地项目直接按当前 `project.roots.length > 1` 显示多目录标识，
-不按任务数、打开 tab 数或当前 cwd 推断。0/1 个 root 使用 Folder / FolderOpen，多个 root
-使用 Lucide Folders / 对应的 FoldersOpen；打开版保留叠放轮廓并展开前层文件夹。
-侧栏按现有展开态选择开/关图标；composer 当前项目 chip 和项目选项使用收起图标，
-不新增菜单开合语义。两处共用图标组件，roots 更新后直接重绘，无独立缓存或持久化字段。
-远程项目继续使用既有连接状态/云图标。尺寸、线宽、主题色和可访问名称沿用所在控件。
+不按任务数、打开 tab 数或当前 cwd 推断。0/1 个 root 使用 Folder，多个 root 使用 Lucide Folders；不随展开收起变化。
+侧栏、顶部与 composer 共用图标组件，worktree 独立标识；顶部 Git 浮层见 [顶部目录规格](../../ui/workspace-header-structure.md)。组件，roots 更新后直接重绘，无独立缓存或持久化字段。
+远程项目侧栏和顶部同样使用目录数量图标；既有连接状态/云图标移到设备信息旁独立展示，composer 远程入口保持原状。尺寸、线宽、主题色和可访问名称沿用所在控件。
 验收覆盖 0/1/多 root、侧栏展开/收起、composer 当前项/候选及 roots 由多变单；
 复用 VP14 桌面和 VP13 手机用例，在深浅主题检查实际图形与项目选择路径。
 
@@ -979,7 +1020,7 @@ subscribe in flight -> runtime available/restart -> old ACK rejected
 
 ## 2026-09-11 用户 UI 纠偏与迁移补充（覆盖旧 UI 裁决）
 
-- 沿用本项目的项目行和分区交互，恢复项目/任务折叠、分区拖动顺序与 hover 操作，沿用原偏好。项目区新增为 Plus，任务新增为 MessageCirclePlus。时间线能力保留但暂不展示入口；项目排序移入标题右键菜单。项目行不显示独立箭头，以 Folder/FolderOpen 表达折叠状态；hover/focus/touch 保留“更多、查看文件、新建任务”三个按钮。右键包含查看文件、新建任务与更多菜单的全部操作，兼容键盘菜单键/Shift+F10 与触屏长按。
+- 沿用本项目的项目行和分区交互，恢复项目/任务折叠、分区拖动顺序与 hover 操作，沿用原偏好。项目区新增为 Plus，任务新增为 MessageCirclePlus。时间线能力保留但暂不展示入口；项目排序移入标题右键菜单。项目行不显示独立箭头，目录图标只表达 root 数量，不再表达折叠状态；hover/focus/touch 保留“更多、查看文件、新建任务”三个按钮。右键包含查看文件、新建任务与更多菜单的全部操作，兼容键盘菜单键/Shift+F10 与触屏长按。
 - 创建向导先选本地/远端，再填名称和源文件夹。名称使用文件夹图标组合输入，源文件夹使用整块可点击添加区；路径输入仅属于目录浏览器。0 root 项目仍合法。远端可选择已保存连接或在向导内添加连接，选择已有项目或创建远端项目；侧栏不提供独立“添加连接”。
 - 名称聚焦沿用当前表单的共享 Input：边框和背景使用 DESIGN.md 的 focused token，不另叠 outline 或父容器焦点环。自动聚焦、鼠标点击和 Tab 返回均遵守此规则，深浅主题、窄屏及强制颜色模式一致。`ui-shell/manual-review/pending/command-center-focus.test.ts` 的 DIALOG-FOCUS-01 验证共享创建弹窗，并用取消退出，不写入项目。
 - 复用现有连接对话框、目录浏览器和 Host 服务，不创建 workspace tab 或 Agent 来浏览目录。连接归连接管理器，表单只持有草稿，保存归所属 Host；取消/切换目标后拒绝迟到 UI 结果。只有显式选中已有项目或新项目保存成功才添加本机入口。桌面 continuous 与手机 replayable 不变。
@@ -1005,7 +1046,26 @@ subscribe in flight -> runtime available/restart -> old ACK rejected
 
 ### 项目行快捷入口补充
 
+项目行与聊天框项目菜单共用项目详情浮层，本地和远程项目均支持 hover / focus。标题只显示一次项目名，正文不再重复「项目名称」。本地项目正文仅显示「目录」，按项目 `roots` 原顺序逐项展示完整绝对路径；零目录显示「—」，不创建目录。远程项目在相同布局中保留 Host 的连接状态、进度、设备名、连接类型和地址。长路径换行，浮层不超出可用视口；浮层较窄时标签和值改为上下排列，避免目录被挤成一字一行。沿用现有移出、失焦、Escape 关闭和文字复制行为，触屏点击仍执行原有项目操作。
+
+2026-11-06 关闭时序：项目行与聊天框项目菜单均在离开触发区和详情区时立即关闭，不等待关闭计时器或退场动画。快速扫过多个项目不得产生迟到打开或残留叠层；同一入口的 pointer / focus 共用唯一的 300ms 打开任务，离开时撤销。触发区与详情之间的 4px 间隙作为连续命中区，允许移入详情选择、复制文字；选区不阻止离开关闭。触屏操作不排入 hover 打开任务。
+
+```text
+pointer / focus → 一个可撤销的打开任务 → 当前详情
+离开区域 / 失焦 / Escape → 撤销任务 + 立即关闭
+触发区 ↔ 4px 连续命中区 ↔ 详情（可选择、复制）
+```
+
+详情只读取既有项目与 Host 投影；hover 不查询目录、不建连接、不创建 workspace。桌面与手机共享组件，深浅主题及中英文遵守同一展示规则。
+
+```text
+项目 name / roots → 通用详情：标题 + 目录列表
+可选远程 Host     → 追加连接状态、进度、设备、类型和地址
+```
+
 更多下拉与右键复用同一组操作定义，菜单均为非模态，快捷按钮不触发行折叠。查看文件复用现有 WorkspaceFileTree：单 root 直接打开，多 root 由文件按钮菜单选择；零 root 保留禁用按钮，不创建目录或任务。离线远端仍只允许移除本机入口，不借本机文件服务读远端路径。
+
+项目行右键的每个查看文件条目统一显示「查看文件 · 绝对路径」，只有一个 workspace 时也显示完整的 `rootPath`；不缩写为目录名或 `~`。多目录文件菜单复用相同文案，行内文件按钮仍只显示动作提示。项目文件菜单限制在浮层可用宽度内，长路径可换行，避免窄屏裁掉路径。桌面与手机窄屏、深浅主题均沿用共享菜单样式。
 
 文件树展示目标归侧栏 UI，项目折叠状态按 Host + project ID 归常驻侧栏，查看文件后返回列表时保持。远端连接/绑定归现有连接管理器；只有显式查看文件才请求工作区绑定，手机只走可信 shared-host switchWorkspace。迟到的旧打开请求不得覆盖新选择，任务归属和 continuous/replayable 语义不变。
 
@@ -1103,6 +1163,7 @@ Shell active workspace + task UI -> 选中态；mobileViewState -> 手机标记
 
 ### 2026-09-11 补充：输入框项目选择器与侧栏同源
 
+- 桌面项目菜单整体排除原生窗口拖拽命中。菜单向上展开并与标题栏重叠时，搜索框仍可点击聚焦、输入和筛选；菜单外标题栏保留拖拽。Web 与手机沿用同一搜索行为。
 - 项目选择器列出侧栏完整的未删除虚拟项目，包含未打开目录、零 root、自定义名称与本机保留的远程入口；不再读取 workspace tabs，不截断为前 5 项。项目排序复用侧栏偏好；置顶项目排在普通项前，区内顺序不变。搜索文案为“搜索项目” / “Search projects”，按项目名称和 roots 搜索。
 - `project-sidebar` 的窗口级 Provider 单独持有项目树读取及偏好；侧栏与 composer 读取同一投影。Host 仍是项目、roots、远端入口的唯一权威，UI 不写库、不创建第二份项目缓存。读取错误显式显示，不退回 tabs。远端离线/未解析入口可见但不可选。
 - 选中态取草稿 `projectId` 与 workspace 的 Host 身份，同 cwd 的不同项目独立。无项目归属显示“选择项目”。选择项只调用现有 `onCreateTask({projectId, hostId})`，由 Root/Host 的 `prepareSession` 准备主要目录（零 root 自动补齐），再进入草稿；不自行按目录推断归属、不为展示项目拉起 Agent。已提交 session 的 cwd 与归属不改。
@@ -1128,7 +1189,7 @@ user selects {hostId, projectId} -> existing Root createTask -> Host prepareSess
 
 - 详情元数据通过已有 workspace-scoped `ZCodeTaskService.getTaskMeta` 读取 Host 索引（CLI 事实镜像 + Host 组织态），不再读取 CLI active runtime 的 `readSession`，也不依赖旧列表/query cache 是否恰好含当前任务。已归档历史直接打开仍可读取标题。首发尚未落索引时只复用现有未提交乐观元数据，不新增事实写者。
 - 详情读取由现有 active-task hook 拥有；监听当前 workspace 的列表变更、已有 taskListVersion 和 projects 广播重读。请求按 service/attachment + workspaceKey + taskId 隔离；后发请求优先，切换身份或卸载即丢弃迟到结果。失败记录日志，不能拿前一任务标题填当前任务，也不为标题恢复 CLI。
-- 自动归档判据、七天追溯生效及未读 CAS 不变。项目树接受新结果时，只对同 Host + workspaceKey + taskId 从 `archived=false` 变为 `true` 的任务，调用既有 `removeTaskState` 清理本窗口选中态/详情；手动、自动、另一端归档保持相同效果。不把首次读到已归档记录、离线缺行、移除项目入口或失败响应当成归档事件；明确打开既有归档历史仍可查看。
+- 自动归档判据、七天追溯生效及未读 CAS 不变。项目树接受新结果时，只对同 Host + workspaceKey + taskId 从 `archived=false` 变为 `true` 的任务，调用既有 `removeTaskState` 清理本窗口选中态/详情；手动、自动、另一端归档保持相同效果。不把首次读到已归档记录、离线缺行、移除项目入口或失败响应当成归档事件；明确打开既有归档历史仍可查看。读取在途期间，如果有导航提交打开了这个任务（同 workspaceKey + taskId），以之后的导航为准，这一轮不清理：项目树读取是 single-flight，读取期间的新变化只排队到下一轮，所以被接受的快照可能已经过期（例如归档、取消归档、打开在一次读取内先后发生），清理又无法撤回，不能用过期快照顶掉更新的导航（2026-11-06，PLM-EXT-P3C 运行时证据）。
 - 自动归档发生时退出当前详情到原工作区草稿，不自动选中下一条同名任务。导航和草稿仍由现有 session UI store 拥有；项目读取 hook 只比较两个已接受快照，不持久化第二份 archived 或新增同步计时器。
 - CLI/Host schema、migration、owner/lease 以及消息流协议均不变。远端元数据经现有 scoped service/attachment，桌面保持 continuous，手机保持 shared-host + replayable；归档清理不发送停止/删除 CLI 命令。
 
@@ -1194,6 +1255,23 @@ Host 首轮/定时扫描 → SettingService.get → 锁内重读旧配置
 
 验证：macOS Electron `desktop-e2e-20261014095631138-p83694-9cfbd531c2af7be8` 2/2 通过，覆盖旧配置冷启动关闭、手动开启后的真实 SQLite 归档、第二次冷启动保留开启，以及既有标题/置顶/未读路径。截图与 Host 日志确认仅在手动开启后归档两条超期会话。根增量单测 1432 文件 / 16280 项通过、6 项跳过，root/E2E typecheck、lint、架构与 fixture check 通过。真实手机配对、SSH/WSL 和 Windows/Linux GUI 未实测；独立 Host 配置隔离由服务单测覆盖，用例保持 pending。
 
+### 取消归档后不被自动归档拉回（2026-11-24）
+
+用户反馈：任务列表里「取消归档」后很快又被归档。复现（真实 `TaskIndexRepo` + `ProjectRepository`）：开启自动归档后，CLI 最后活动早于保留期的任务被扫描归档；手动取消归档只把 `archived` 写回 0，`cli_updated_at` 按 I6 不变，下一轮扫描（每 5 分钟、设置变更补扫或重启首轮）仍满足判据，又被写回 `archived=1`。手动取消归档和自动归档两个写者都写 Host 的 `archived`，但扫描判据不认识用户的取消归档。
+
+- 取消归档视为一次用户活动：Host 组织态新增 `tasks.unarchived_at`（可空，加法迁移 `0011_task_unarchived_at`）。只在 `archived` 由 1 变 0 的那次 `updateTaskState` 写 `Date.now()`；重复请求、置顶、未读、导入等其他写入不改它。它只供自动归档判据使用，不进排序，不改任何 `cli_*` 列。
+- `archiveInactive` 判据补一条：`coalesce(unarchived_at, 0) < now − N 天`。即「CLI 最后活动」与「最后一次手动取消归档」都早于保留期才自动归档。取消归档后保留期内不再被拉回；之后仍无活动，才按原规则再次归档。
+- 不加超时、重试或 UI 兜底；手动归档、自动归档、置顶与运行中例外、扫描触发点均不变。降级到旧版本时新列被忽略，旧版本行为与修复前相同。
+
+```text
+手动取消归档 ─► updateTaskState(archived 1→0) ─► archived=0, unarchived_at=now
+                                                      │
+扫描（启动首轮 / 每 5 分钟 / 设置变更）─► archiveInactive：
+   cli_updated_at < cutoff ∧ coalesce(unarchived_at,0) < cutoff ∧ 其余条件不变 ─► archived=1
+```
+
+验收 AMT07：开启七天归档、28 天前任务已被自动归档 → 归档管理取消归档 → 设置变更补扫（以同样超期的哨兵任务被归档证明扫描已执行）后仍未归档 → 重启首轮扫描后仍未归档且在侧栏可见。AMT06：自动归档的超期会话在归档管理永久删除，Host 行与 CLI 会话均移除。
+
 ## 侧栏搜索与视图切换（2026-09-15，SBV01–SBV06）
 
 本节覆盖此前「时间线隐藏入口、右键选择项目/任务排序、读取旧时间偏好」的规则。
@@ -1249,3 +1327,19 @@ Host readTree + CLI 时间镜像 -> 纯选择器 -> 项目列表 / 最近更新�
 项目视图和 task 时间线共用滚动容器，复用 ScrollFadeViewport 的 24px mask。内容未溢出时无 mask；顶部仅下缘渐隐，中间上下缘渐隐，底部仅上缘渐隐。内容或容器尺寸变化后重新计算，导航栏和底部账户区域不参与 mask。保留列表原有间距、纵向滚动、拖拽边界，桌面和手机、深浅主题共用透明度渐变，不增加颜色或业务状态。
 
 MR !2897 手机文件导航：identity 的权威 session 映射与实际 services 注册共同证明连接有效，不要求 session 重复保存 identity 字段。跨 workspace 的 `workspace-bridge-open` 使用 `fileTreeTaskId` 与 `taskHostId` 定位可信任务 cwd，不能同时携带选择任务的 `taskId` 或 project 草稿。Host 复用任务目录准备，不设置 `initialTaskId`；手机新 Root 初始打开文件树，不选任务、不清除未读。旧 Root 的待返回请求仍遵循原有 generation 清理。关闭文件树后清除壳层已消费的打开请求，侧栏重挂载不得再次消费旧入口。
+
+## 2026-10-26 fork 归属交接与远端历史空归属修复
+
+CLI 的 fork 提交与 Host 的项目归属是两个 owner 的独立提交。Host 收到成功或重复 fork ACK 后，按同 workspace 的父任务继承项目与固化执行目录，落库成功后才将 ACK 返回界面。项目 ID 不进入 CLI 协议。sessions-index 首次摄入使用同一父任务证据，不能仅凭目录猜 fork 项目；通知早于 ACK 和 ACK 重放均不得覆盖用户已修改的归属。
+
+```text
+CLI 提交 fork → Host 继承父任务组织态 → 返回 ACK → UI 打开
+      └─ sessions-index → 首次摄入继承同一父任务（顺序可交换）
+重启 → Host 迁移完成 → CLI 持久化父链 → 冷订阅历史正文
+```
+
+远端已有强制项目约束，历史 remote owner 的 NULL 行是未完成的交接。新增版本化数据迁移只修复可证明的归属：优先同 owner、同 workspace、同 root 的父任务；没有父引用的独立任务只能匹配唯一未删除单 root 项目。零或多匹配、外部父任务、断链不猜测、不自动创建项目。迁移只写 tasks.project_id 与首次判定位，保留正文镜像、时间、置顶、归档、未读和执行目录。后续 CLI 事实摄入可补齐晚到的父任务/项目证据。
+
+本地合法 NULL、已有非空归属及跨 owner 行不能被当前 Host 重分配。重复启动/摄入幂等。迁移使用现有 runner 和表级备份，旧 migration checksum 不变。
+
+合并兼容边界：`0010_remote_task_ownership` 保留 3.17.2 已发布的迁移行为，不修改 checksum 或重跑迁移。当前事实摄入与 fork ACK 则沿用首次判定位：只有尚未完成归属判定的同 owner 远端记录可以补齐晚到证据，已判定的归属（包括 NULL）不会因重放再次继承父项目。创建回执查询与 fork 归属预留同时保留，各自沿原事务提交，不新增第二份归属状态。

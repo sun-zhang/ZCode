@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ManagedWorktreeActivity } from "#src/git.js";
 import type { RemoteTarget } from "#src/remoteTarget.js";
 import { publicZCodeErrorCodeSchema } from "./errorCodes.js";
 import { REMOTE_ASSET_INSTALL_MODES } from "../remoteAssetInstallMode.js";
@@ -133,6 +134,9 @@ export const sourceServerUpdateRequestSchema = z
   })
   .strict();
 export type SourceServerUpdateRequest = z.input<typeof sourceServerUpdateRequestSchema>;
+
+/** 取消更新只接收线路身份；是否处于可取消的本机阶段由 Host 判断（R3 §6.3）。 */
+export const sourceServerUpdateCancelProfileIdSchema = z.string().uuid();
 
 /**
  * 设备级生命周期操作（停止、重启远端服务，RDLC-01）只接收设备身份；具体走哪条连接由 Host 路由，
@@ -300,13 +304,29 @@ export const sourceServerConnectionStateSchema = z.enum([
 export type SourceServerConnectionState = z.infer<typeof sourceServerConnectionStateSchema>;
 
 /** 远端任务 owner 的活动投影；身份用于隔离，实际路径仅用于展示。 */
-export const sourceServerRunningTaskSchema = z
+const sourceServerRunningSessionSchema = z
   .object({
     sessionId: nonEmptyStringSchema,
     workspacePath: nonEmptyStringSchema,
     workspaceIdentity: nonEmptyStringSchema.optional(),
   })
   .strict();
+
+/**
+ * 正在创建或后台删除的受管 worktree（docs/git/worktree.md §6.4）：停止或更新远端服务会中断其中的 git 操作，
+ * 所以与运行中的会话列在同一份清单里，运行中数量取清单长度。
+ */
+const sourceServerWorktreeActivitySchema = z
+  .object({
+    kind: z.enum(["worktree-creating", "worktree-removing"]),
+    path: nonEmptyStringSchema,
+  })
+  .strict() satisfies z.ZodType<ManagedWorktreeActivity>;
+
+export const sourceServerRunningTaskSchema = z.union([
+  sourceServerRunningSessionSchema,
+  sourceServerWorktreeActivitySchema,
+]);
 export type SourceServerRunningTask = z.infer<typeof sourceServerRunningTaskSchema>;
 export const sourceServerRunningTasksSchema = z.array(sourceServerRunningTaskSchema);
 
@@ -343,6 +363,8 @@ export const sourceServerConnectionStateSnapshotSchema = z
     upgradeTarget: z.enum(["controller", "server"]).optional(),
     /** 远端当前 release 由显式降级安装时，被替换的版本；向导据此不自动升级。 */
     downgradedFrom: nonEmptyStringSchema.optional(),
+    /** 更新处于本机阶段（probe、release 解析与本机下载），`cancelSourceUpdate` 可取消（R3 §6.3）。 */
+    updateCancelable: z.literal(true).optional(),
     errorCode: publicZCodeErrorCodeSchema.optional(),
     retryable: z.boolean().optional(),
     installPreview: sourceServerInstallPreviewSchema.optional(),

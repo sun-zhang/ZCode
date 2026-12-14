@@ -1,7 +1,7 @@
 import { usePanelRef } from "react-resizable-panels";
 import { logger } from "@/logger.js";
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
-import { FolderOpenIcon, PanelLeftCloseIcon, PanelLeftOpenIcon } from "lucide-react";
+import { FoldersIcon, FolderOpenIcon } from "lucide-react";
 import { PreviewPane } from "@/PreviewPane.js";
 import { WorkspaceFileTree } from "@/workspace-file-tree/WorkspaceFileTree.js";
 import { Button } from "@/components/ui/button.js";
@@ -41,15 +41,28 @@ export function FileManagerPane({
   const [headerContainer, setHeaderContainer] = useState<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [isNarrow, setIsNarrow] = useState(mobileOverlay);
+  const [layoutEpoch, setLayoutEpoch] = useState(0);
+  const previewPanelRef = usePanelRef();
+  const directoryPanelRef = usePanelRef();
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const observer = new ResizeObserver(([entry]) => {
       if (entry && entry.contentRect.width > 0) setIsNarrow(entry.contentRect.width < 384);
+      // Bug 原因：组宽某帧 <80px 时两个 collapsible 分栏会被一起折叠到 0，库按分栏宽度之和测组宽，之后无法自愈（黑屏）。
+      // 容器恢复宽度时若两栏仍都是 0，重挂载分组让它按默认/已存布局重新测量。
+      if (
+        entry &&
+        entry.contentRect.width >= 160 &&
+        previewPanelRef.current?.getSize().asPercentage === 0 &&
+        directoryPanelRef.current?.getSize().asPercentage === 0
+      ) {
+        setLayoutEpoch((epoch) => epoch + 1);
+      }
     });
     observer.observe(container);
     return () => observer.disconnect();
-  }, []);
+  }, [previewPanelRef, directoryPanelRef]);
   const workspaceKey = target.workspaceIdentity?.trim() || target.workspacePath;
   const storedNavigationPreferenceOpen = useZCodeStore(
     (state) => state.fileManagerNavigationOpenByWorkspace[workspaceKey],
@@ -72,17 +85,16 @@ export function FileManagerPane({
     : (initialNavigationOpenOverride ?? storedNavigationPreferenceOpen ?? true);
   const canNavigate = Boolean(target.workspacePath && (!source || source.path));
   const showNavigation = canNavigate && navigationOpen;
-  const previewPanelRef = usePanelRef();
-  const directoryPanelRef = usePanelRef();
   const navigationOnly = showNavigation && (isNarrow || mobileOverlay);
   useLayoutEffect(() => {
+    // layoutEpoch：分组重挂载后需要重新应用显隐。
     // Panel 的 className 只作用于内层，hidden 会留下外层占位；用库的布局状态收起并恢复宽度。
     if (navigationOnly) previewPanelRef.current?.collapse();
     else previewPanelRef.current?.expand();
     if (showNavigation) directoryPanelRef.current?.expand();
     else directoryPanelRef.current?.collapse();
     logger.debug("[FileManager] 更新目录布局", { showNavigation, navigationOnly });
-  }, [showNavigation, navigationOnly, previewPanelRef, directoryPanelRef]);
+  }, [showNavigation, navigationOnly, previewPanelRef, directoryPanelRef, layoutEpoch]);
   const navigationLabel = intl.formatMessage({
     id: showNavigation ? "fileManager.hideNavigation" : "fileManager.showNavigation",
   });
@@ -110,22 +122,18 @@ export function FileManagerPane({
       className="@container flex h-full min-h-0 min-w-0 flex-col"
       data-file-manager-pane
     >
-      <div className="flex h-10 shrink-0 items-center border-b border-border bg-surface/30">
+      <div className="flex h-10 shrink-0 items-center border-b border-border/50 bg-surface/30">
         {canNavigate ? (
-          <div className="flex shrink-0 items-center border-r border-border px-1.5">
+          <div className="relative flex shrink-0 items-center px-1.5 after:absolute after:right-0 after:top-1/2 after:h-[12px] after:-translate-y-1/2 after:border-r after:border-border/50 after:content-['']">
             <Button
               variant="ghost"
-              size="icon-sm"
+              size="icon-md"
               onClick={toggleNavigation}
               aria-label={navigationLabel}
               title={navigationLabel}
               aria-expanded={showNavigation}
             >
-              {showNavigation ? (
-                <PanelLeftCloseIcon className="size-4" />
-              ) : (
-                <PanelLeftOpenIcon className="size-4" />
-              )}
+              <FoldersIcon className="size-4" />
             </Button>
           </div>
         ) : null}
@@ -138,6 +146,7 @@ export function FileManagerPane({
         </div>
       </div>
       <ResizablePanelGroup
+        key={layoutEpoch}
         layoutId="file-manager-layout"
         panelIds={FILE_MANAGER_PANEL_IDS}
         disabled={!showNavigation || isNarrow || mobileOverlay}
@@ -169,7 +178,7 @@ export function FileManagerPane({
           className={cn(
             WORKSPACE_VERTICAL_RESIZE_HANDLE_CLASS_NAME,
             // 内部分隔线没有面板圆角，高亮需上下贴边，并与目录边框共用热区中线。
-            "before:pointer-events-none before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-border before:content-[''] after:inset-y-0 after:rounded-none after:left-1/2 after:-translate-x-1/2",
+            "before:pointer-events-none before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-border/50 before:content-[''] after:inset-y-0 after:rounded-none after:left-1/2 after:-translate-x-1/2",
             (!showNavigation || isNarrow || mobileOverlay) && "hidden",
           )}
         />

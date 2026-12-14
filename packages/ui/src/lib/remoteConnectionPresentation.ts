@@ -6,10 +6,12 @@ import type { RemoteConnectionAction } from "@/lib/remoteConnectionPresentationT
 export {
   classifyRemoteConnectionError,
   formatRemoteConnectionError,
+  formatRemoteWorkspaceActionError,
   shouldShowStandaloneRemoteErrorToast,
 } from "@/lib/remoteConnectionPresentationErrors.js";
 export type { RemoteConnectionErrorPresentation } from "@/lib/remoteConnectionPresentationErrors.js";
 export type { RemoteConnectionAction } from "@/lib/remoteConnectionPresentationTypes.js";
+import { SOURCE_SERVER_UPDATE_IN_PROGRESS_ERROR_CODE } from "@zcode/shared";
 import type {
   ConnectionProfile,
   RemoteTarget,
@@ -130,6 +132,13 @@ export function resolveRemoteConnectionPresentation(
     tone = "progress";
     icon = "spinner";
     action = input.wizard ? "cancel" : "none";
+  } else if (input.errorCode === SOURCE_SERVER_UPDATE_IN_PROGRESS_ERROR_CODE) {
+    // 更新期间被拒绝的连接是等待点：设备正在更新，不计为连接失败，只提供重试（R3 §6.3）。
+    status = "pending";
+    short = "updating";
+    tone = "progress";
+    icon = "spinner";
+    action = "retry";
   } else if (
     input.state === "identity-change-pending" ||
     input.errorCode === "source-server-identity-change-pending"

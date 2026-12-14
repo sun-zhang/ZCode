@@ -15,6 +15,7 @@ import type {
 import type { SteerTurnOptions, SubmitPromptOptions } from "../../../app/types.js";
 import { runWithSessionResidencyFinalization } from "../../../session-execution/index.js";
 import { inputIntentMetadata } from "../input-intent.js";
+import { MODEL_UNAVAILABLE_REASON_CODE, resolveModelUnavailableMessage } from "../prompt-turn.js";
 import { requireRecord } from "../record-access.js";
 import type { V4CommandCoreHost, V4SessionRecordView } from "../types.js";
 import {
@@ -32,7 +33,8 @@ export class V4GoalCompactRejectedError extends Error {
       | "compactOperationLock"
       | "restoreWarning"
       | "guard.planGoalMutuallyExclusive"
-      | "emptyObjective",
+      | "emptyObjective"
+      | typeof MODEL_UNAVAILABLE_REASON_CODE,
     message: string,
   ) {
     super(message);
@@ -44,6 +46,38 @@ export class V4GoalCompactRejectedError extends Error {
 // 仅看 runtime activeTurn 会留下一个极短的重复 compact 窗口；controller WeakSet 只补齐
 // operation lock 的同步边界，不复制 queue 或 lifecycle 业务状态。
 const manualCompactControllers = new WeakSet<AbortController>();
+
+export function preflightCompactOperation(
+  host: V4CommandCoreHost,
+  record: V4SessionRecordView,
+): void {
+  const controller = record.activeAbortController;
+  if (
+    record.app.runtime.getActiveTurnInfo()?.kind === "compact" ||
+    (controller && manualCompactControllers.has(controller)) ||
+    host.hasQueueItemKind?.(record.app.sessionId, "compact")
+  ) {
+    throw new V4GoalCompactRejectedError(
+      "compactOperationLock",
+      "Compact is already running or queued",
+    );
+  }
+  if (record.restoreWarning)
+    throw new V4GoalCompactRejectedError("restoreWarning", record.restoreWarning.message);
+}
+
+export function preflightGoalModel(
+  record: V4SessionRecordView,
+  selection: Parameters<typeof resolveModelUnavailableMessage>[1],
+  planEnabled?: boolean,
+): void {
+  if (planEnabled)
+    throw new V4GoalCompactRejectedError(
+      "guard.planGoalMutuallyExclusive",
+      "Plan and Goal cannot be active at the same time.",
+    );
+  rejectUnavailableModel(record, selection);
+}
 
 /**
  * compact：手动上下文压缩，模型选择固定在命令接收边界，无 instructions 变体。
@@ -59,26 +93,7 @@ async function compact(
 ): Promise<CommandResult | undefined> {
   const record = requireRecord(host, envelope.sessionId);
   const activeTurn = record.app.runtime.getActiveTurnInfo();
-  const activeController = record.activeAbortController;
-  if (
-    activeTurn?.kind === "compact" ||
-    (activeController ? manualCompactControllers.has(activeController) : false) ||
-    host.hasQueueItemKind?.(record.app.sessionId, "compact")
-  ) {
-    host.logger?.info?.("v4 compact already running or queued, rejected", {
-      commandId: envelope.commandId,
-      sessionId: record.app.sessionId,
-      workspacePath: record.workspace.workspacePath,
-    });
-    throw new V4GoalCompactRejectedError(
-      "compactOperationLock",
-      "Compact is already running or queued",
-    );
-  }
-  if (record.restoreWarning) {
-    // 与 prompt-turn 相同的闸门：恢复失败的会话不能静默续写（含 compact turn）。
-    throw new V4GoalCompactRejectedError("restoreWarning", record.restoreWarning.message);
-  }
+  preflightCompactOperation(host, record);
 
   // 旧 compact 没有携带选择，导致菜单 B 被忽略；旧客户端也在此固定会话选择，
   // 不能等模型就绪或排队结束后再读可变 Session。只取模型，不消费草稿模式/Plan。
@@ -139,14 +154,16 @@ export async function startManualCompact(
     inputId: string;
     intent: NonNullable<SubmitPromptOptions["intent"]>;
     foregroundPromotionLeaseId?: string;
+    preflighted?: boolean;
   },
 ): Promise<void> {
-  if (record.restoreWarning) {
+  if (!params.preflighted && record.restoreWarning) {
     throw new V4GoalCompactRejectedError("restoreWarning", record.restoreWarning.message);
   }
-  // 冷恢复后用户可能直接触发 /compact（不先经 sendText），compact 的后台模型请求
-  // 同样需要模型就绪检查——钩子（见 types.ts）。
-  await host.ensureModelReady?.(record);
+  // 冷恢复后用户可能直接触发 /compact（不先经 sendText），排队的 compact 提升时也不再经过
+  // sendText 的 preflight；与 sendText 共用同一份模型准入，模型不在 Registry 时在接纳前拒绝，
+  // 不让 Core 建模失败后以 Registry 内部文案结束 compact。
+  if (!params.preflighted) rejectUnavailableModel(record, params.intent.modelSelection);
   const abortController = new AbortController();
   // compact 的真实模型请求在后台执行，但 Stop 仍通过
   // record.activeAbortController 中断。不登记 controller，压缩中的请求会跑到自然结束。
@@ -332,8 +349,15 @@ export async function applyGoalCommand(
     objective: string;
     foregroundPromotionLeaseId?: string;
     intent?: SteerTurnOptions["intent"];
+    preflighted?: boolean;
   },
 ): Promise<void> {
+  // 目标写入后会立刻后台续跑；模型准入必须先于 held queue 裁决与 setTarget，避免先改目标再拒绝。
+  if (!params.preflighted)
+    rejectUnavailableModel(
+      record,
+      params.intent?.modelSelection ?? record.app.runtime?.getSessionModelSelection?.(),
+    );
   // held choice 裁决（同 sendText；sendGoalCommand）。
   await applyHeldQueueDisposition(
     host,
@@ -414,6 +438,15 @@ async function resumeGoal(
   envelope: CommandEnvelope,
 ): Promise<CommandResult | undefined> {
   const record = requireRecord(host, envelope.sessionId);
+  await applyResumeGoal(host, record, { inputId: envelope.commandId });
+  return undefined;
+}
+
+export async function applyResumeGoal(
+  host: V4CommandCoreHost,
+  record: V4SessionRecordView,
+  params: { inputId: string; foregroundPromotionLeaseId?: string; preflighted?: boolean },
+): Promise<void> {
   if (record.activeAbortController) {
     // 同 sendGoalCommand：resume 属旧 goalSession 的非 pause 动作，运行中拒绝。
     throw new V4GoalCompactRejectedError(
@@ -423,31 +456,45 @@ async function resumeGoal(
   }
   // 只跳过续跑仍会留下 active Goal + Plan；恢复目标前就检查，不能先写入再拒绝。
   const planEnabled = record.app.runtime?.getPlanEnabled?.() ?? record.app.getMode?.() === "plan";
-  if (planEnabled && (await record.app.readTarget())) {
+  if (!params.preflighted && planEnabled && (await record.app.readTarget())) {
     throw new V4GoalCompactRejectedError(
       "guard.planGoalMutuallyExclusive",
       "Plan and Goal cannot be active at the same time.",
     );
   }
+  // 恢复目标后会用会话常驻模型续跑；同样先于状态写入做模型准入。
+  if (!params.preflighted)
+    rejectUnavailableModel(record, record.app.runtime?.getSessionModelSelection?.());
   const target = await record.app.updateTargetStatus("active");
   if (!target) {
     host.logger?.info?.("v4 resumeGoal without target, noop", {
-      commandId: envelope.commandId,
+      commandId: params.inputId,
       sessionId: record.app.sessionId,
     });
-    return undefined;
+    if (params.foregroundPromotionLeaseId)
+      record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
+    return;
   }
   await continueGoalAfterChange(host, record, {
-    inputId: envelope.commandId,
+    inputId: params.inputId,
+    foregroundPromotionLeaseId: params.foregroundPromotionLeaseId,
     reason: "goal_resumed",
   });
-  return undefined;
+}
+
+/** goal/compact 组内统一的模型准入拒绝；判定本体在 prompt-turn 的模型准入，与 sendText 完全一致。 */
+function rejectUnavailableModel(
+  record: V4SessionRecordView,
+  selection: Parameters<typeof resolveModelUnavailableMessage>[1],
+): void {
+  const message = resolveModelUnavailableMessage(record, selection);
+  if (message) throw new V4GoalCompactRejectedError(MODEL_UNAVAILABLE_REASON_CODE, message);
 }
 
 /**
  * goal 变更后的续跑（旧 continueGoalAfterChange 搬运，set/resume 两处共用）：
  * plan 模式或已有 active turn 时不续跑（只落库目标，用户后续显式推进）；
- * 否则模型就绪检查 → 上锁 → 后台 continueActiveTarget。
+ * 否则上锁 → 后台 continueActiveTarget。模型准入已在目标写入前完成。
  */
 async function continueGoalAfterChange(
   host: V4CommandCoreHost,
@@ -463,7 +510,6 @@ async function continueGoalAfterChange(
   // continueActiveTarget 是 App 的必选能力；能否继续只取决于当前模式和是否已有活跃 turn。
   const canContinue = !isPlanMode && !record.activeAbortController;
   if (canContinue) {
-    await host.ensureModelReady?.(record);
     const abortController = new AbortController();
     record.activeAbortController = abortController;
     void runWithSessionResidencyFinalization(record, () =>
@@ -476,6 +522,8 @@ async function continueGoalAfterChange(
     ).catch(() => {
       // 后台 goal continuation 的失败经事件流降级上报；兜底防 unhandled rejection。
     });
+  } else if (params.foregroundPromotionLeaseId) {
+    record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
   }
   // 旧协议路径在续跑起跑后立即 afterStateMutation(goal_set/goal_replaced/goal_resumed)
   // → 钩子等价替代；v4 投影经 TargetChanged 事件自然收口。

@@ -89,6 +89,7 @@ interface TranscriptFootprint {
   //（footprint 不计数 → 缺这两类 marker 的事件日志被误判为已覆盖）。
   goalVerificationCount: number;
   modelChangeCount: number;
+  worktreeCreatedCount: number;
 }
 
 interface ParsedSubagentOutput {
@@ -522,6 +523,8 @@ function subagentInfoFromToolPart(
       : {};
   const output = part.state.status === "completed" ? parseJsonObject(part.state.output) : null;
   const metadata = part.metadata && typeof part.metadata === "object" ? part.metadata : {};
+  // 新 part 的身份由 Agent 工具结算写进 part.metadata（同步失败的 error part 也有），排在文本之前；
+  // 升级前写下的旧 part 只有回执文本，靠 agentId 行。这个兜底不能删（!3624 评审 CR-01）。
   const explicitAgentId =
     stringField(output, "agentId") ??
     stringField(metadata, "agentId") ??
@@ -532,6 +535,8 @@ function subagentInfoFromToolPart(
     agentType:
       stringField(output, "agentType") ??
       stringField(metadata, "agentType") ??
+      // 历史 Agent 输入使用 subagent_type；漏读会让通用回退覆盖 App 中的真实名称。
+      stringField(input, "subagent_type") ??
       stringField(input, "agent") ??
       stringField(input, "agentType") ??
       "subagent",
@@ -651,6 +656,87 @@ function forkContextFromMetadata(metadata: Record<string, unknown> | undefined):
       ? { targetMessageId: context.targetMessageId }
       : {}),
   };
+}
+
+// ── 冷恢复合并的事件词汇表（cold-event-merge 按它决定每类事件的权威来源）──
+// 新增 SessionEventType 时在这里归类；未归类的事件仍被兜底保留，但每次冷恢复会记一条
+// unclassified 诊断。
+export const LIVE_ONLY_EVENT_TYPES = new Set<string>([
+  SessionEventType.PluginUiResourceUpdated,
+  SessionEventType.PluginUiResourceListChanged,
+  SessionEventType.PluginUiAppToolCallRequested,
+  SessionEventType.PluginUiInstanceClosed,
+]);
+
+export const MEMORY_ONLY_EVENT_TYPES = new Set<string>([
+  SessionEventType.SessionResumed,
+  SessionEventType.SessionTitleUpdated,
+  SessionEventType.SessionModeChanged,
+  SessionEventType.PermissionRequested,
+  SessionEventType.PermissionResolved,
+  SessionEventType.PermissionDenied,
+  SessionEventType.UserInputAutoResolutionUpdated,
+  SessionEventType.BackgroundTaskStarted,
+  SessionEventType.BackgroundTaskUpdated,
+  SessionEventType.BackgroundTaskCompleted,
+  // workflow run 进度：权威事实在 dwf_event journal 与内存事件里，durable transcript（message/part）
+  // 从不合成它，所以它与 BackgroundTask* 同类——memory-only 权威。不分类的后果不是丢事件
+  // （兜底分支同样保留），而是每次冷恢复刷一条 unclassified 诊断，把"真的漏了词汇表"这个
+  // 信号淹掉。
+  SessionEventType.DynamicWorkflowRunProgress,
+  SessionEventType.TargetChanged,
+  SessionEventType.RewindTriggered,
+  SessionEventType.TurnExecutionModelFallback,
+]);
+
+export const TRANSCRIPT_DERIVED_EVENT_TYPES = new Set<string>([
+  SessionEventType.SessionCreated,
+  // 受管 worktree 创建结果：权威事实是 transcript 中的 worktree_creation timeline part。
+  SessionEventType.WorktreeCreated,
+  SessionEventType.TurnStarted,
+  SessionEventType.ModelSelected,
+  SessionEventType.ModelStreaming,
+  SessionEventType.ModelComplete,
+  SessionEventType.ToolCallScheduled,
+  SessionEventType.ToolCallStarted,
+  SessionEventType.ToolCallResult,
+  SessionEventType.ToolCallError,
+  SessionEventType.TurnComplete,
+  SessionEventType.TurnError,
+  SessionEventType.CompactStarted,
+  SessionEventType.CompactCompleted,
+  SessionEventType.CompactFailed,
+  SessionEventType.TargetCompletionVerification,
+  SessionEventType.SessionForked,
+  SessionEventType.SubagentSpawned,
+  SessionEventType.SubagentMessage,
+  SessionEventType.SubagentStopped,
+]);
+
+export const HOOK_LIFECYCLE_EVENT_TYPES = new Set<string>([
+  SessionEventType.HookRunStarted,
+  SessionEventType.HookRunProgress,
+  SessionEventType.HookRunCompleted,
+  SessionEventType.HookRunFailed,
+  SessionEventType.HookRunBlocked,
+]);
+
+/** 受管 worktree 的创建结果（docs/git/worktree.md §6.6.4）；新建会话首轮前或 fork 分隔标记后。 */
+function worktreeCreationOfMessage(
+  message: MessageWithParts,
+):
+  | Extract<
+      MessagePart,
+      { type: "timeline"; timelineType: "worktree_creation" }
+    >["worktreeCreation"]
+  | undefined {
+  if (getConversationMessageProjectionPolicy(message) !== "timelineOnly") return undefined;
+  for (const part of message.parts) {
+    if (part.type === "timeline" && part.timelineType === "worktree_creation") {
+      return part.worktreeCreation;
+    }
+  }
+  return undefined;
 }
 
 function isForkTimelineMessage(message: MessageWithParts): boolean {
@@ -1128,32 +1214,17 @@ function hydratedModelKey(modelSelection: ModelSelection): string {
   return `${modelSelection.providerId}\u0000${modelSelection.modelId}\u0000${modelSelection.options?.reasoningLevel ?? ""}`;
 }
 
-function sessionModelSelectionOfHydratedMessage(
-  modelSelection: ModelSelection,
-): ModelSelection | null {
-  // Bug 原因：加速卡是单轮执行 Selection（selectionScope=execution），消息保留它用于记录
-  // 真实执行模型；但冷恢复曾把该字段误当成会话选型，重启后因此生成「加速 → 原模型」的
-  // 虚假切换提示。live 路径的 execution 作用域本就不发 ModelSelected，cold 必须同语义。
-  return isHighspeedProviderId(modelSelection.providerId) ? null : modelSelection;
-}
-
-function turnModelSelectionOfUserMessage(message: MessageWithParts): ModelSelection | null {
-  if (message.info.role !== "user") return null;
-  const modelSelection = message.info.modelSelection;
-  return modelSelection ? sessionModelSelectionOfHydratedMessage(modelSelection) : null;
-}
-
-function assistantModelSelectionOf(message: MessageWithParts): ModelSelection | null {
-  if (message.info.role !== "assistant") return null;
+function turnModelSnapshot(message: MessageWithParts): ModelSelection | null {
+  if (message.info.role === "user") return message.info.modelSelection ?? null;
   if (message.info.semantics?.kind === "timeline_event") return null;
   if (!message.info.providerId || !message.info.modelId) return null;
-  return sessionModelSelectionOfHydratedMessage({
+  return {
     providerId: String(message.info.providerId),
     modelId: String(message.info.modelId),
     ...(message.info.reasoningLevel
       ? { options: { reasoningLevel: message.info.reasoningLevel } }
       : {}),
-  });
+  };
 }
 
 function modelChangeToModelOf(message: MessageWithParts): HydratedTimelineModel | null {
@@ -1179,16 +1250,21 @@ function modelChangeToModelOf(message: MessageWithParts): HydratedTimelineModel 
   return null;
 }
 
-function modelChangeKeyOfPart(
-  part: Extract<MessagePart, { type: "timeline" }> & { timelineType: "model_change" },
-): string {
-  const from = part.fromModel
-    ? `${part.fromModel.providerId}/${part.fromModel.modelId}/${part.fromModel.options?.reasoningLevel ?? ""}`
-    : "<unknown>";
-  const to = part.toModel
-    ? `${part.toModel.providerId}/${part.toModel.modelId}/${part.toModel.options?.reasoningLevel ?? ""}`
-    : "<unknown>";
-  return `${String(part.anchorMessageId ?? part.messageID)}\u0000${from}\u0000${to}`;
+function acceptedTurnModel(
+  message: MessageWithParts,
+  pending: HydratedTimelineModel | null,
+): HydratedTimelineModel | null {
+  const snapshot = turnModelSnapshot(message);
+  const model = snapshot ?? pending?.modelSelection;
+  // 加速卡是单轮执行模型：不进入会话基线，也不允许改用旧配置记录。
+  if (!model || isHighspeedProviderId(model.providerId)) return null;
+  if (!snapshot) return pending;
+  // 只有特殊的子代理首轮需要保留“正在使用”语义；普通配置意图不能覆盖提交事实。
+  return pending?.previousModelSelection === null &&
+    pending.modelSelection.providerId === model.providerId &&
+    pending.modelSelection.modelId === model.modelId
+    ? { modelSelection: model, previousModelSelection: null }
+    : { modelSelection: model };
 }
 
 // preface 轮开轮门槛：只含 model_change/session_fork 宿主等不可渲染内容的 assistant
@@ -1336,8 +1412,8 @@ function steerDeliveryOfMessage(message: MessageWithParts): "guide" | "queue" | 
 /**
  * 轮边界判定：真实 user starter（guide steer 除外——内联当前轮）或 model-only
  * 唤醒触发（background wake / goal continuation 各开一轮）。
- * 注：live 的「合流」场景（active loop 未结束时通知并入当前轮）冷路径无法从持久
- * 事实区分，统一按边界处理——内容不丢、无气泡，仅轮归属与 live 合流场景有已知差异。
+ * active loop 内消费的通知由 shared policy 按持久化 inputPresentation 保留在原轮，
+ * 避免冷恢复拆轮后与稳定 fork anchor 冲突；缺失标记的 legacy 通知仍沿用唤醒规则。
  */
 function isTurnBoundaryStarter(message: MessageWithParts): boolean {
   if (isRealUserTurnStarter(message)) {
@@ -1479,6 +1555,14 @@ function collectTurnOutput(options: {
           turnId,
         );
       }
+      const worktreeCreation = worktreeCreationOfMessage(message);
+      if (worktreeCreation) push(SessionEventType.WorktreeCreated, { ...worktreeCreation }, turnId);
+      index += 1;
+      continue;
+    }
+    const innerWorktreeCreation = worktreeCreationOfMessage(message);
+    if (innerWorktreeCreation) {
+      push(SessionEventType.WorktreeCreated, { ...innerWorktreeCreation }, turnId);
       index += 1;
       continue;
     }
@@ -1718,14 +1802,13 @@ export function synthesizeEventsFromMessages(
         : {}),
     });
   };
-  const selectAcceptedTurnModel = (fallback: ModelSelection | null): void => {
-    const selected = pendingTimelineModel ?? (fallback ? { modelSelection: fallback } : null);
+  const selectAcceptedTurnModel = (message: MessageWithParts): void => {
+    const selected = acceptedTurnModel(message, pendingTimelineModel);
     pendingTimelineModel = null;
     selectTurnModel(selected);
   };
   const recordTimelineModel = (selection: HydratedTimelineModel): void => {
     pendingTimelineModel = selection;
-    selectTurnModel(selection);
   };
 
   const finishTurn = (input: {
@@ -1810,15 +1893,21 @@ export function synthesizeEventsFromMessages(
           targetMessageId: forkContext.targetMessageId,
         });
       }
+      const worktreeCreation = worktreeCreationOfMessage(message);
+      if (worktreeCreation) push(SessionEventType.WorktreeCreated, { ...worktreeCreation });
+      index += 1;
+      continue;
+    }
+    const worktreeCreation = worktreeCreationOfMessage(message);
+    if (worktreeCreation) {
+      // 新建 worktree 会话：首轮之前的宿主消息；投影暂存到首个 TurnStarted 落在轮顶。
+      push(SessionEventType.WorktreeCreated, { ...worktreeCreation });
       index += 1;
       continue;
     }
     const timelineModel = modelChangeToModelOf(message);
     if (timelineModel) {
-      // model_change timeline part 是已接受轮的持久边界事实；
-      // 宿主消息不能完全跳过、只靠后续 user message model 快照碰巧重建：
-      // 快照缺失/滞后时 marker 就会消失，所以先消费显式 toModel，
-      // 下一个 TurnStarted 仅使用该权威选型，不再被滞后快照覆盖。
+      // 先暂存；是否采用要等对应轮次的快照到达，记录本身不能推进模型基线。
       recordTimelineModel(timelineModel);
       index += 1;
       continue;
@@ -1833,7 +1922,7 @@ export function synthesizeEventsFromMessages(
       lastTurnId = turnId;
       const launchText = textOfMessage(message.parts);
       const turnStartedAtMs = messageCreatedAtMs(message) ?? baseMs + seq;
-      selectAcceptedTurnModel(turnModelSelectionOfUserMessage(message));
+      selectAcceptedTurnModel(message);
       push(
         SessionEventType.TurnStarted,
         {
@@ -1886,7 +1975,7 @@ export function synthesizeEventsFromMessages(
         const turnId = `hydrate-turn-${turnNumber}`;
         lastTurnId = turnId;
         const turnStartedAtMs = messageCreatedAtMs(message) ?? baseMs + seq;
-        selectAcceptedTurnModel(turnModelSelectionOfUserMessage(message));
+        selectAcceptedTurnModel(message);
         push(
           SessionEventType.TurnStarted,
           {
@@ -1947,7 +2036,7 @@ export function synthesizeEventsFromMessages(
       const turnId = `hydrate-turn-${turnNumber}`;
       lastTurnId = turnId;
       const turnStartedAtMs = messageCreatedAtMs(message) ?? baseMs + seq;
-      selectAcceptedTurnModel(assistantModelSelectionOf(message));
+      selectAcceptedTurnModel(message);
       push(
         SessionEventType.TurnStarted,
         { turnNumber, input: "", inputVisibility: "model-only" },
@@ -1990,7 +2079,7 @@ export function synthesizeEventsFromMessages(
     const turnStartedAtMs = messageCreatedAtMs(message) ?? baseMs + seq;
     // timeline part 与下一个 accepted turn 之间可以夹着 legacy synthetic
     // context，不能靠「紧邻前一条」猜测；持有显式边界直到真正开轮。
-    selectAcceptedTurnModel(turnModelSelectionOfUserMessage(message));
+    selectAcceptedTurnModel(message);
     push(
       SessionEventType.TurnStarted,
       {
@@ -2054,7 +2143,7 @@ function transcriptFootprint(
 ): TranscriptFootprint {
   const compactOperations = new Set<string>();
   const goalVerificationKeys = new Set<string>();
-  const modelChangeKeys = new Set<string>();
+  let pendingModel: HydratedTimelineModel | null = null;
   for (const fact of mergeGoalVerificationEntryFacts(goalVerificationEntries)) {
     goalVerificationKeys.add(fact.key);
   }
@@ -2068,9 +2157,9 @@ function transcriptFootprint(
     forkTimelineCount: 0,
     goalVerificationCount: 0,
     modelChangeCount: 0,
+    worktreeCreatedCount: 0,
   };
-  // 模型切换 footprint = 相邻真实 user 轮持久化选型快照的变化次数（与投影 marker 的
-  // 生成条件同源：本轮实际选型 ≠ 上一轮）。
+  // 只在开轮时消耗选型；guide 等内联消息不另开一轮。
   let lastModelKey: string | null = null;
 
   for (const message of messages) {
@@ -2079,10 +2168,17 @@ function transcriptFootprint(
     }
     if (isRealUserTurnStarter(message)) {
       footprint.userTurnCount += 1;
-      const model = turnModelSelectionOfUserMessage(message);
-      if (model) {
-        const key = hydratedModelKey(model);
-        if (lastModelKey !== null && key !== lastModelKey) {
+    }
+    if (isTurnBoundaryStarter(message)) {
+      const selected = acceptedTurnModel(message, pendingModel);
+      pendingModel = null;
+      if (selected) {
+        const model = selected.modelSelection;
+        const key = `${model.providerId}\u0000${model.modelId}`;
+        if (
+          key !== lastModelKey &&
+          (selected.previousModelSelection === null || lastModelKey !== null)
+        ) {
           footprint.modelChangeCount += 1;
         }
         lastModelKey = key;
@@ -2118,7 +2214,11 @@ function transcriptFootprint(
         continue;
       }
       if (part.type === "timeline" && part.timelineType === "model_change") {
-        modelChangeKeys.add(modelChangeKeyOfPart(part));
+        pendingModel = modelChangeToModelOf(message);
+        continue;
+      }
+      if (part.type === "timeline" && part.timelineType === "worktree_creation") {
+        footprint.worktreeCreatedCount += 1;
         continue;
       }
       const compact =
@@ -2134,9 +2234,6 @@ function transcriptFootprint(
   }
   footprint.compactMarkerCount = compactOperations.size;
   footprint.goalVerificationCount = goalVerificationKeys.size;
-  // 新数据的 timeline part 是显式 boundary authority；旧数据无 part 时才依赖
-  // 相邻轮 model 快照变化数。两者表达同一批边界，取 max 避免重复计数。
-  footprint.modelChangeCount = Math.max(footprint.modelChangeCount, modelChangeKeys.size);
   return footprint;
 }
 
@@ -2175,6 +2272,9 @@ function projectionFootprint(
     modelChangeCount: rows.filter(
       (row) => row.kind === "timelineMarker" && row.marker.type === "modelChange",
     ).length,
+    worktreeCreatedCount: rows.filter(
+      (row) => row.kind === "timelineMarker" && row.marker.type === "worktreeCreated",
+    ).length,
   };
 }
 
@@ -2196,6 +2296,7 @@ function footprintCovered(expected: TranscriptFootprint, actual: TranscriptFootp
     actual.forkTimelineCount >= expected.forkTimelineCount &&
     actual.goalVerificationCount >= expected.goalVerificationCount &&
     actual.modelChangeCount >= expected.modelChangeCount &&
+    actual.worktreeCreatedCount >= expected.worktreeCreatedCount &&
     valuesCover(expected.assistantTexts, actual.assistantTexts) &&
     valuesCover(expected.reasoningTexts, actual.reasoningTexts) &&
     valuesCover(expected.toolCallIds, actual.toolCallIds)

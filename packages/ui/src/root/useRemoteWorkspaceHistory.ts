@@ -28,7 +28,9 @@ import {
   buildSshRemoteHostKey,
   createUuid,
   parseRemoteWorkspaceIdentity,
+  REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE,
   stripRemoteTargetSecrets,
+  type PublicZCodeErrorCode,
 } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import {
@@ -80,6 +82,22 @@ import { loadConnectionProfileCredentials } from "@/root/reconnectRemoteWorkspac
 import type { WorkspacePersistenceGate } from "@/hooks/useTabPersistence.js";
 
 export { reconnectRemoteWorkspaceHistoryEntry };
+
+/**
+ * 远程 workspace 链路的失败：`code` 是公开错误码，给用户看的文字由显示层按码翻译
+ * （formatRemoteWorkspaceActionError / formatRemoteConnectionError）；message 只是排查用的技术描述，
+ * 会出现在连接向导的「详情」和日志里。
+ *
+ * Bug 原因：这里原来直接 `throw new Error("远程 workspace session 不存在: …")` 等中文，连接向导
+ * 和新建任务的 toast 把 message 原样显示，英文等界面也看到中文。
+ */
+function remoteWorkspaceError(
+  code: PublicZCodeErrorCode,
+  message: string,
+  retryable: boolean,
+): Error & { code: PublicZCodeErrorCode; retryable: boolean } {
+  return Object.assign(new Error(message), { code, retryable });
+}
 
 export function updateRemoteWorkspaceRecoveringKeys(
   currentKeys: string[],
@@ -161,7 +179,11 @@ export async function bindRemoteWorkspaceContextAndGetSession(params: {
   workspacePurpose?: "project" | "conversation";
 }): Promise<RemoteWorkspaceSession> {
   if (!getRemoteWorkspaceSession(params.sessionId)) {
-    throw new Error(`远程 workspace session 不存在: ${params.sessionId}`);
+    throw remoteWorkspaceError(
+      REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE,
+      `Remote workspace session not found: ${params.sessionId}`,
+      true,
+    );
   }
   const binding = await params.platform.bindRemoteWorkspaceSessionContext?.({
     remoteSessionId: params.sessionId,
@@ -173,14 +195,22 @@ export async function bindRemoteWorkspaceContextAndGetSession(params: {
   // bind 前捕获的对象仍指向 A，因此必须在 ready ACK 后按 sessionId 重新读取当前 services。
   const currentSession = getRemoteWorkspaceSession(params.sessionId);
   if (!currentSession) {
-    throw new Error(`远程 workspace session 不存在: ${params.sessionId}`);
+    throw remoteWorkspaceError(
+      REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE,
+      `Remote workspace session not found: ${params.sessionId}`,
+      true,
+    );
   }
   const workspaceIdentity =
     binding?.workspaceIdentity?.trim() ||
     currentSession.workspaceIdentity?.trim() ||
     params.workspaceIdentity?.trim();
   if (!workspaceIdentity) {
-    throw new Error(`远程 workspace bind 未返回权威 identity: ${params.sessionId}`);
+    throw remoteWorkspaceError(
+      REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE,
+      `Remote workspace bind returned no authoritative identity: ${params.sessionId}`,
+      true,
+    );
   }
   return {
     ...currentSession,
@@ -234,10 +264,6 @@ interface OpenRemoteWorkspaceFromHistoryParams {
   connectRemoteWorkspaceTarget: (
     target: Parameters<IPlatformService["connectRemote"]>[0],
     requestId?: string,
-  ) => Promise<string>;
-  resolveRemoteWorkspaceCanonicalPath: (
-    sessionId: string,
-    workspacePath: string,
   ) => Promise<string>;
   bindRemoteWorkspaceScope: (
     sessionId: string,
@@ -297,7 +323,11 @@ export async function reconnectRemoteWorkspaceByKey({
     (entry) => buildWorkspaceSessionKey(entry) === workspaceKey,
   );
   if (!sessionEntry) {
-    throw new Error(`远程 workspace 不在当前窗口中，无法重连: ${workspaceKey}`);
+    throw remoteWorkspaceError(
+      "remote-connection-unknown",
+      `Remote workspace is not open in this window and cannot be reconnected: ${workspaceKey}`,
+      false,
+    );
   }
 
   await runReconnectRemoteWorkspace(sessionEntry, options);
@@ -556,6 +586,19 @@ export async function restoreSourceRemoteWorkspaceGroup(params: {
   }
 }
 
+/** tab 是目录 owner 的唯一事实；只认仍注册在 store 中的 session，断连残留的 id 不算 owner。 */
+function readLiveRemoteWorkspaceOwner(
+  tabStoreApi: RemoteWorkspaceTabStoreReader,
+  target: Pick<RemoteWorkspaceSessionEntry, "workspacePath" | "workspaceIdentity">,
+): string | undefined {
+  const key = buildWorkspaceSessionKey(target);
+  const sessionId = tabStoreApi
+    .getState()
+    .tabs.filter(isWorkspaceTab)
+    .find((tab) => buildWorkspaceSessionKey(tab) === key)?.remoteSessionId;
+  return sessionId && getRemoteWorkspaceSession(sessionId) ? sessionId : undefined;
+}
+
 function shouldKeepRemoteWorkspaceInTabs(params: {
   tabStoreApi: RemoteWorkspaceTabStoreReader;
   workspacePath: string;
@@ -615,7 +658,6 @@ export async function openRemoteWorkspaceFromHistoryEntry({
   setReconnectingRemoteWorkspaceKeys,
   loadCredential,
   connectRemoteWorkspaceTarget,
-  resolveRemoteWorkspaceCanonicalPath,
   bindRemoteWorkspaceScope,
   disposeRemoteWorkspaceSession,
   addTab,
@@ -666,7 +708,6 @@ export async function openRemoteWorkspaceFromHistoryEntry({
       setReconnectingRemoteWorkspaceKeys,
       loadCredential,
       connectRemoteWorkspaceTarget,
-      resolveRemoteWorkspaceCanonicalPath,
       bindRemoteWorkspaceScope,
       disposeRemoteWorkspaceSession,
       bindRemoteWorkspacePath,
@@ -682,6 +723,7 @@ export async function openRemoteWorkspaceFromHistoryEntry({
           workspacePath,
           workspaceIdentity,
         }),
+      readLiveWorkspaceOwner: (target) => readLiveRemoteWorkspaceOwner(tabStoreApi, target),
       onWorkspaceActivated: (target) => {
         logger.debug("[Root] 远程历史 workspace ready，提交 tab 与 draft 激活", target);
         onWorkspaceActivated?.(target);
@@ -798,7 +840,11 @@ export async function selectRemoteWorkspaceProjectFromDialog({
   if (!remoteTarget) {
     // 手机 web relay 复用 remote session store 只做服务路由，没有本地可重连 target。
     // 远程历史的选目录/持久化流程必须有 target，缺失时直接阻断，避免把无 target 的桥接 session 写进历史。
-    throw new Error(`远程 workspace session 缺少连接目标: ${sessionId}`);
+    throw remoteWorkspaceError(
+      "remote-connection-unknown",
+      `Remote workspace session has no connection target: ${sessionId}`,
+      false,
+    );
   }
 
   // Bug 原因：项目已经给出 Host 的 cwd/identity，再 realpath 会将路径别名拆成两个 scope。
@@ -1227,7 +1273,13 @@ export function useRemoteWorkspaceHistory({
 
         if (Date.now() - startedAt >= 3000) {
           window.clearInterval(pollTimer);
-          reject(new Error(`等待远程 workspace session 就绪超时: ${sessionId}`));
+          reject(
+            remoteWorkspaceError(
+              "remote-connection-timeout",
+              `Timed out waiting for remote workspace session to become ready: ${sessionId}`,
+              true,
+            ),
+          );
         }
       }, 50);
     });
@@ -1345,7 +1397,11 @@ export function useRemoteWorkspaceHistory({
         const boundWorkspacePath = remoteSession.workspacePath ?? workspacePath;
         const boundWorkspaceIdentity = remoteSession.workspaceIdentity;
         if (!boundWorkspaceIdentity) {
-          throw new Error(`远程 workspace bind 缺少 stable identity: ${sessionId}`);
+          throw remoteWorkspaceError(
+            REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE,
+            `Remote workspace bind returned no stable identity: ${sessionId}`,
+            true,
+          );
         }
         return {
           workspacePath: boundWorkspacePath,
@@ -1416,7 +1472,6 @@ export function useRemoteWorkspaceHistory({
           loadCredential: services.credentialService.load,
           getSettings: services.settingService.get,
           connectRemoteWorkspaceTarget,
-          resolveRemoteWorkspaceCanonicalPath,
           bindRemoteWorkspaceScope,
           disposeRemoteWorkspaceSession: handleCancelRemoteProject,
           bindRemoteWorkspacePath,
@@ -1432,6 +1487,7 @@ export function useRemoteWorkspaceHistory({
               workspacePath,
               workspaceIdentity,
             }),
+          readLiveWorkspaceOwner: (target) => readLiveRemoteWorkspaceOwner(tabStoreApi, target),
           onWorkspaceActivated: (target) => {
             logger.debug("[Root] 远程 workspace ready，提交 tab 与 draft 激活", target);
             onWorkspaceActivated?.(target);
@@ -1482,7 +1538,6 @@ export function useRemoteWorkspaceHistory({
       connectRemoteWorkspaceTarget,
       handleCancelRemoteProject,
       onWorkspaceActivated,
-      resolveRemoteWorkspaceCanonicalPath,
       resetLogsForWorkspaceKey,
       services.credentialService,
       services.settingService,
@@ -2017,7 +2072,6 @@ export function useRemoteWorkspaceHistory({
         setReconnectingRemoteWorkspaceKeys,
         loadCredential: services.credentialService.load,
         connectRemoteWorkspaceTarget,
-        resolveRemoteWorkspaceCanonicalPath,
         bindRemoteWorkspaceScope,
         disposeRemoteWorkspaceSession: handleCancelRemoteProject,
         addTab,
@@ -2034,7 +2088,6 @@ export function useRemoteWorkspaceHistory({
       commitRemoteWorkspaceSessionMutation,
       connectRemoteWorkspaceTarget,
       handleCancelRemoteProject,
-      resolveRemoteWorkspaceCanonicalPath,
       resetLogsForWorkspaceKey,
       onWorkspaceActivated,
       services.credentialService,

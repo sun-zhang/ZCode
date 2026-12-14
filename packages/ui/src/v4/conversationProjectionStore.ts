@@ -24,6 +24,7 @@ import {
   type TopicFrameDeliveryKind,
 } from "@zcode/shared/zcode-protocol-v4";
 import { logger } from "@/logger.js";
+import type { IntlInstance } from "@/i18n/IntlProvider.js";
 import type { ConversationTurnNavigatorHydrationResult } from "@/v4/conversationTurnNavigatorHelpers.js";
 import type { ConversationTransport } from "@/v4/transport.js";
 import { ConversationRowPool } from "@/v4/conversationRowSharing.js";
@@ -41,6 +42,29 @@ import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
 const RUNTIME_RECYCLE_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
 
 /**
+ * runtime 反复回收、退避重连额度耗尽时写入 `lastError` 的终态 code（`fault.subscription.*` 词表）。
+ *
+ * Bug 原因：这里原来直接存中文句子「ZCode agent runtime 已被回收，重连未成功」，会话错误面板和
+ * 子代理输出区都原样显示，英文等界面也看到中文；遥测按 code 聚合时还只能归到
+ * `fault.subscribe.unknown`。现在 store 只存 code，文案在显示层用下面的 formatConversationSubscriptionError 按当前 locale 翻译。
+ */
+export const SUBSCRIPTION_RUNTIME_RECYCLED = "fault.subscription.runtimeRecycledReconnectFailed";
+
+/**
+ * 把订阅终态 `lastError` 转成给用户看的文字。认得的 code 翻译成当前语言；
+ * 其余（底层错误原文、其它 fault code）保持原样，便于反馈和排查时对上日志。
+ */
+export function formatConversationSubscriptionError(
+  intl: Pick<IntlInstance, "formatMessage">,
+  lastError: string,
+): string {
+  if (lastError === SUBSCRIPTION_RUNTIME_RECYCLED) {
+    return intl.formatMessage({ id: "chat.error.runtimeRecycledReconnectFailed" });
+  }
+  return lastError;
+}
+
+/**
  * accepted ACK 后等待权威输入投影的宽限期。
  *
  * Core admission 的 ACK 不等待 TurnStarted/QueueItem/userInput 投影；正常情况下这两条
@@ -54,8 +78,14 @@ export function requiresAcceptedInputProjection(type: string): boolean {
   return ACCEPTED_INPUT_COMMAND_TYPES.has(type);
 }
 
-/** 退避耗尽时展示给用户的 lastError（无底层 error 对象可引用的换代路径）。 */
-const RUNTIME_RECYCLED_ERROR = "ZCode agent runtime 已被回收，重连未成功";
+/** recovery flight 的起因。只由调用点显式给出，不从状态反推，否则日志会把两种原因混成一个。 */
+type RecoveryReason =
+  | "staleAuthority"
+  | "deltasWithoutBase"
+  | "applyGap"
+  | "contentFault"
+  | "assemblyFault"
+  | "acceptedInputSilent";
 
 function monotonicNow(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -84,16 +114,26 @@ function isRuntimeRecycleError(error: unknown): boolean {
   );
 }
 
+function acceptedInputProjectionId(
+  row: ConversationSnapshot["rows"]["window"][number],
+): string | undefined {
+  if (
+    (row.kind === "userInput" && row.origin === "realUser") ||
+    (row.kind === "timelineMarker" && row.marker.type === "compact") ||
+    (row.kind === "turnHeader" && (row.state === "failed" || row.state === "completedInterrupted"))
+  ) {
+    return row.sourceCommandId;
+  }
+  return undefined;
+}
+
 function hasAcceptedInputProjection(
   snapshot: ConversationSnapshot | null,
   commandId: string,
 ): boolean {
   if (!snapshot) return false;
   if (snapshot.queue.items.some((item) => item.sourceCommandId === commandId)) return true;
-  return snapshot.rows.window.some(
-    (row) =>
-      row.kind === "userInput" && row.origin === "realUser" && row.sourceCommandId === commandId,
-  );
+  return snapshot.rows.window.some((row) => acceptedInputProjectionId(row) === commandId);
 }
 
 export type ConversationStoreStatus =
@@ -125,6 +165,13 @@ export interface ConversationStoreState {
   /** Renderer 首帧 timing；与 snapshot 一起通知，避免 UI 读取到半更新的诊断状态。 */
   rendererTiming?: SessionOpenRendererTiming;
   optimisticCommands: readonly OptimisticCommand[];
+  /** 编辑重发期间仅供显示的旧 rows；不参与权威 snapshot、命令或恢复裁决。 */
+  editPresentation: {
+    commandId: string;
+    logEpoch: string;
+    rows: ConversationSnapshot["rows"];
+    errorAt: number | null;
+  } | null;
   /** loadOlder 在途标记（自动预取防重入）。 */
   loadingOlder: boolean;
   /** CLI 完整有效 projection 返回的终态计划目录。 */
@@ -156,6 +203,7 @@ const INITIAL_STATE: ConversationStoreState = {
   lastError: null,
   rendererTiming: undefined,
   optimisticCommands: [],
+  editPresentation: null,
   loadingOlder: false,
   sessionPlans: [],
   planDirectoryRevision: 0,
@@ -524,7 +572,34 @@ export class ConversationProjectionStore {
   }
 
   private setState(patch: Partial<ConversationStoreState>): void {
-    this.state = { ...this.state, ...patch };
+    const next = { ...this.state, ...patch };
+    const edit = next.editPresentation;
+    const editFailed =
+      edit &&
+      next.snapshot?.control.lastError !== null &&
+      next.snapshot?.control.lastError !== undefined &&
+      next.snapshot.control.lastError.at !== edit.errorAt;
+    if (editFailed) {
+      next.optimisticCommands = next.optimisticCommands.filter(
+        (command) => command.commandId !== edit.commandId,
+      );
+      this.clearAcceptedInputProjectionWatch(edit.commandId);
+    }
+    if (
+      edit &&
+      (next.status === "error" ||
+        next.status === "closed" ||
+        next.snapshot?.logEpoch !== edit.logEpoch ||
+        !next.optimisticCommands.some((command) => command.commandId === edit.commandId) ||
+        hasAcceptedInputProjection(next.snapshot, edit.commandId) ||
+        editFailed)
+    ) {
+      // Bug 根因：branch cut 和 replacement 分帧到达时，立即显示截断会先缩再撑。
+      // 权威 snapshot 仍即时推进；只在同 commandId 输入或明确失败/换代时交接显示，
+      // 并在同一次通知中释放旧 rows，不能靠 ACK 或定时器猜测 replacement 已到达。
+      next.editPresentation = null;
+    }
+    this.state = next;
     for (const listener of this.listeners) listener();
   }
 
@@ -545,6 +620,7 @@ export class ConversationProjectionStore {
       this.subscriptionHasAppliedBase = false;
       this.setState({
         subscriptionId: null,
+        editPresentation: null,
         projectionReady: false,
         status: snapshot.state === "faulted" ? "error" : "connecting",
         lastError: snapshot.lastError?.message ?? null,
@@ -764,6 +840,7 @@ export class ConversationProjectionStore {
     this.setState({
       status: "connecting",
       subscriptionId: null,
+      editPresentation: null,
       lifecycle: undefined,
       projectionReady: false,
     });
@@ -772,7 +849,8 @@ export class ConversationProjectionStore {
     if (this.scheduleRuntimeRecycleReconnect(this.generation)) return;
     // 退避额度耗尽（runtime 反复回收）：必须落 error 暴露「重新连接」入口，
     // 否则 connecting 无 timer 就是永久转圈，连手动重试都没有。
-    this.setState({ status: "error", lastError: RUNTIME_RECYCLED_ERROR });
+    // 只存 code，文案由显示层翻译（见 formatConversationSubscriptionError）。
+    this.setState({ status: "error", lastError: SUBSCRIPTION_RUNTIME_RECYCLED });
   }
 
   /** 新 runtime 就绪：与 onRuntimeRestart 同义，携原水位重订阅。 */
@@ -802,7 +880,7 @@ export class ConversationProjectionStore {
 
   /** row command/query 的 epoch/entity authority 失效，复用 same-sub recovery 收敛。 */
   recoverFromStaleAuthority(): void {
-    this.requestRecovery();
+    this.requestRecovery(false, { reason: "staleAuthority" });
   }
 
   /** SessionDataLayer 帧路由入口。 */
@@ -841,7 +919,7 @@ export class ConversationProjectionStore {
     if (frame.payload.kind === "deltas" && !this.subscriptionHasAppliedBase) {
       // ACK(snapshot) 不构成 applied base；initial 丢失后即便数值 fromSeq 恰好
       // 对上旧 projection，也不能把新 epoch delta 拼到旧状态。
-      this.requestRecovery(deliveryKind === "recovery");
+      this.requestRecovery(deliveryKind === "recovery", { reason: "deltasWithoutBase" });
       return;
     }
     this.applyFrame(frame, {
@@ -919,7 +997,7 @@ export class ConversationProjectionStore {
         // subscription 的 online/recovery gap 则保持 same-sub。
         void this.connect({ forceSnapshot: true });
       } else {
-        this.requestRecovery(context.recovery);
+        this.requestRecovery(context.recovery, { reason: "applyGap" });
       }
       return;
     }
@@ -1051,7 +1129,7 @@ export class ConversationProjectionStore {
     // 必然再被拒；deliveryKind 也不改变结论——本端读不懂这份内容。唯一可能产出不同字节的是
     // 强制 snapshot，所以直接跳到它，它再被内容拒绝就停手，不把订阅烧在必然失败的重试上。
     if (isDeterministicContentFault(reasonCode)) {
-      this.requestRecovery(true, { contentFault: true });
+      this.requestRecovery(true, { contentFault: true, reason: "contentFault" });
       return;
     }
     // 缺失/伪 deliveryKind 会以 undefined typed fault 到达；若 recovery 已在途，
@@ -1062,10 +1140,13 @@ export class ConversationProjectionStore {
       this.recovery.postRecoveryGapPending ||= this.recovery.validFrameSeen;
       return;
     }
-    this.requestRecovery(recoveryFault);
+    this.requestRecovery(recoveryFault, { reason: "assemblyFault" });
   }
 
-  private requestRecovery(recoveryEvent = false, options: { contentFault?: boolean } = {}): void {
+  private requestRecovery(
+    recoveryEvent = false,
+    options: { contentFault?: boolean; reason?: RecoveryReason } = {},
+  ): void {
     if (this.closed) return;
     const subscriptionId = this.state.subscriptionId;
     if (!subscriptionId) {
@@ -1105,6 +1186,18 @@ export class ConversationProjectionStore {
       contentFault,
     };
     this.recovery = recovery;
+    // 每次 recovery flight 的起因都要可归因。此前六个入口都不记录，排查时只能看到一次
+    // resync，分不清是内容拒收、authority 失效还是 apply 断档——2026-11-03 查
+    // contentRejected 时正是卡在这一步。reason 来自调用点，不从状态反推。
+    logger.lifecycle.warn("v4 conversation store recovery started", {
+      contentFault,
+      event: "v4.conversation.store.recovery.started",
+      generation: this.generation,
+      module: "ui.v4.conversation_projection_store",
+      reason: options.reason ?? "unspecified",
+      status: "recovering",
+      topic: this.topic,
+    });
     // 内容失败跳过 resume 档直接强制 snapshot；瞬态失败仍按原阶梯先试 resume。
     this.issueRecovery(recovery, contentFault);
   }
@@ -1222,7 +1315,18 @@ export class ConversationProjectionStore {
     const contentFault = this.recovery.contentFault && options.contentEligible !== false;
     const code = contentFault ? SUBSCRIPTION_CONTENT_REJECTED : reasonCode;
     this.discardRecovery();
-    logger.warn(`[v4-store] ${this.topic} recovery fail-closed: ${code}`);
+    // 这条是订阅走到终态的唯一记录，用户此时看到的是整块错误面板而不是正文。原来用
+    // logger.warn，生产构建下是 no-op，因此打包版出事时日志里既没有拒收也没有终态。
+    // 走 lifecycle 通道保留它；字段与同文件其他 lifecycle 日志同构，便于按 event 聚合。
+    logger.lifecycle.warn("v4 conversation store recovery fail-closed", {
+      contentFault,
+      event: "v4.conversation.store.recovery.fail_closed",
+      generation: this.generation,
+      module: "ui.v4.conversation_projection_store",
+      reasonCode: code,
+      status: "error",
+      topic: this.topic,
+    });
     this.setState({ status: "error", lastError: code });
   }
 
@@ -1501,8 +1605,31 @@ export class ConversationProjectionStore {
   /** 命令上行前登记 overlay（pending/stopping 展示用）。 */
   markCommandPending(command: OptimisticCommand): void {
     if (this.closed) return;
+    const snapshot = this.state.snapshot;
     this.setState({
       optimisticCommands: [...this.state.optimisticCommands, command],
+      ...(command.type === "editUserQuery" && snapshot
+        ? {
+            editPresentation: {
+              commandId: command.commandId,
+              logEpoch: snapshot.logEpoch,
+              rows: snapshot.rows,
+              errorAt: snapshot.control.lastError?.at ?? null,
+            },
+          }
+        : {}),
+    });
+  }
+
+  /** ACK 不结束行内提交态；由权威输入交接、失败或 store 关闭唤醒，无时间兜底。 */
+  waitForEditPresentation(commandId: string): Promise<void> {
+    if (this.state.editPresentation?.commandId !== commandId) return Promise.resolve();
+    return new Promise((resolve) => {
+      const unsubscribe = this.subscribe(() => {
+        if (this.state.editPresentation?.commandId === commandId) return;
+        unsubscribe();
+        resolve();
+      });
     });
   }
 
@@ -1534,11 +1661,14 @@ export class ConversationProjectionStore {
         this.settleCommand(commandId);
         return;
       }
-      logger.warn("[v4-store] accepted input projection silent, trigger same-sub recovery", {
+      // 同样原为生产构建下 no-op 的 logger.warn：这条是「已接纳的输入没投影出来」的唯一线索。
+      logger.lifecycle.warn("v4 conversation store accepted input projection silent", {
         commandId,
+        event: "v4.conversation.store.accepted_input.silent",
+        module: "ui.v4.conversation_projection_store",
         topic: this.topic,
       });
-      this.requestRecovery();
+      this.requestRecovery(false, { reason: "acceptedInputSilent" });
     }, ACCEPTED_INPUT_PROJECTION_GRACE_MS);
     this.acceptedInputProjectionTimers.set(commandId, timer);
   }
@@ -1573,8 +1703,9 @@ export class ConversationProjectionStore {
     for (const row of snapshot.rows.window) {
       if (row.kind === "userInput" && row.sourceCommandId) {
         acknowledged.add(row.sourceCommandId);
-        if (row.origin === "realUser") inputProjectionIds.add(row.sourceCommandId);
       }
+      const projectionId = acceptedInputProjectionId(row);
+      if (projectionId) inputProjectionIds.add(projectionId);
     }
     const remaining = this.state.optimisticCommands.filter((command) =>
       requiresAcceptedInputProjection(command.type)
@@ -1600,7 +1731,7 @@ export class ConversationProjectionStore {
   }
 
   /** 退订并终结本 store（仅 SessionDataLayer 调用）。 */
-  async close(): Promise<void> {
+  async close(options?: { forget?: boolean }): Promise<void> {
     if (this.closed) return;
     liveProjectionStores.delete(this);
     const closeStartedAt = monotonicNow();
@@ -1626,7 +1757,11 @@ export class ConversationProjectionStore {
     this.subscriptionHasAppliedBase = false;
     this.generation++;
     const { subscriptionId } = this.state;
-    this.setState({ status: "closed", subscriptionId: null });
+    this.setState({
+      ...(options?.forget ? INITIAL_STATE : {}),
+      status: "closed",
+      subscriptionId: null,
+    });
     if (subscriptionId) {
       try {
         await this.transport.unsubscribe(subscriptionId);
